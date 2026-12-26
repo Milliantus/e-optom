@@ -1,0 +1,6 @@
+{
+  "name": "Карта компании — Business OS",
+  "description": "Интерактивная карта бизнеса и рабочее пространство для управления модулями, связями, сделками, заказами, производством и финансами.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
