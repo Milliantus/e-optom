@@ -294,6 +294,19 @@ function validateWorkspaceMutationPermissions(
     };
   }
 
+  // Prevent tampering with auditLog via generic PUT /api/workspace
+  if (
+    'auditLog' in nextState &&
+    canonicalHash(nextState.auditLog ?? []) !== canonicalHash(currentState.auditLog ?? [])
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_SECTION_MUTATION',
+      section: 'auditLog',
+      reason: 'Журнал аудита компании защищен сервером и является append-only.',
+    };
+  }
+
   // Prevent unauthorized modification of server-owned AI state & logs
   if (nextState.ai) {
     if (
