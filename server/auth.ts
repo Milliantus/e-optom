@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import type { CompanyDatabase, DbUser, UserRole } from './db.ts';
+import type { DbUser, UserRole } from './db.ts';
+import type { CompanyStorage } from './database/storage.ts';
 
 export type RoleCapability =
   | 'read_data'
@@ -103,7 +104,7 @@ export function extractBearerToken(req: Request): string | null {
  * Mandatory server-side authentication middleware.
  * Never falls back to an anonymous owner or trusts client-supplied roles/workspace IDs.
  */
-export function requireAuth(db: CompanyDatabase) {
+export function requireAuth(db: CompanyStorage) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
     const token = extractBearerToken(req);
     if (!token) {
@@ -114,18 +115,20 @@ export function requireAuth(db: CompanyDatabase) {
       return;
     }
 
-    const user = db.getUserBySessionToken(token);
-    if (!user) {
-      res.status(401).json({
-        error: 'Сессия недействительна или истекла. Войдите снова.',
-        code: 'SESSION_INVALID',
-      });
-      return;
-    }
-
-    req.authUser = user;
-    req.authToken = token;
-    next();
+    Promise.resolve(db.getUserBySessionToken(token))
+      .then((user) => {
+        if (!user) {
+          res.status(401).json({
+            error: 'Сессия недействительна или истекла. Войдите снова.',
+            code: 'SESSION_INVALID',
+          });
+          return;
+        }
+        req.authUser = user;
+        req.authToken = token;
+        next();
+      })
+      .catch(next);
   };
 }
 
@@ -178,23 +181,95 @@ export function getVerifiedUser(req: AuthenticatedRequest): DbUser {
 
 /**
  * Verifies one-time owner setup token when OWNER_SETUP_TOKEN is configured.
- * If unset, allows claiming the very first owner account ONLY when countUsers() === 0.
+ * Security (P0.2): In production (NODE_ENV=production), missing OWNER_SETUP_TOKEN
+ * MUST block owner creation — no unauthenticated fallback is permitted.
  */
 export function verifyOwnerSetupToken(providedToken: string | undefined): {
   allowed: boolean;
+  code?: 'SETUP_TOKEN_REQUIRED_IN_PROD' | 'SETUP_TOKEN_INVALID';
   reason?: string;
 } {
   const configured = process.env.OWNER_SETUP_TOKEN?.trim();
+  const isProd = process.env.NODE_ENV === 'production';
   if (!configured) {
+    if (isProd) {
+      return {
+        allowed: false,
+        code: 'SETUP_TOKEN_REQUIRED_IN_PROD',
+        reason:
+          'В production-режиме (NODE_ENV=production) переменная OWNER_SETUP_TOKEN обязательна для первоначального создания владельца.',
+      };
+    }
     return { allowed: true };
   }
   if (!providedToken || !constantTimeEqual(providedToken.trim(), configured)) {
     return {
       allowed: false,
+      code: 'SETUP_TOKEN_INVALID',
       reason: 'Требуется корректный OWNER_SETUP_TOKEN для первоначальной настройки владельца.',
     };
   }
   return { allowed: true };
+}
+
+/**
+ * Blocks explicit attempts to spoof actorId, role, workspaceId, permissionLevel,
+ * or bypassApproval via HTTP headers, query parameters, or top-level request body.
+ * Authenticated identity MUST always come exclusively from the server session.
+ */
+export function rejectIdentitySpoofing(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = req.authUser;
+  if (!user) {
+    next();
+    return;
+  }
+
+  const spoofHeaders = ['x-actor-id', 'x-user-role', 'x-role', 'x-workspace-id', 'x-permission-level', 'x-bypass-approval'];
+  for (const h of spoofHeaders) {
+    const val = req.headers[h];
+    if (typeof val === 'string' && val.trim() !== '') {
+      res.status(403).json({
+        error: `Передача служебного заголовка ${h} запрещена: личность и роль определяются только серверной сессией.`,
+        code: 'IDENTITY_SPOOFING_BLOCKED',
+      });
+      return;
+    }
+  }
+
+  const q = req.query as Record<string, unknown>;
+  for (const key of ['actorId', 'actorRole', 'role', 'workspaceId', 'bypassApproval']) {
+    if (typeof q?.[key] === 'string' && q[key].trim() !== '') {
+      res.status(403).json({
+        error: `Подмена параметра ${key} через query-строку запрещена.`,
+        code: 'IDENTITY_SPOOFING_BLOCKED',
+      });
+      return;
+    }
+  }
+
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : null;
+  if (body) {
+    if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && body.workspaceId.trim() !== user.workspaceId) {
+      res.status(403).json({
+        error: 'Попытка подмены workspaceId заблокирована.',
+        code: 'WORKSPACE_SPOOFING_BLOCKED',
+      });
+      return;
+    }
+    if (
+      typeof body.actorId === 'string' ||
+      typeof body.actorRole === 'string' ||
+      body.bypassApproval !== undefined
+    ) {
+      res.status(403).json({
+        error: 'Передача actorId / actorRole / bypassApproval от клиента запрещена.',
+        code: 'IDENTITY_SPOOFING_BLOCKED',
+      });
+      return;
+    }
+  }
+
+  next();
 }
 
 /**

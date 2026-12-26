@@ -1,11 +1,11 @@
 import {
-  CompanyDatabase,
   DEFAULT_WORKSPACE_ID,
   canonicalHash,
   genId,
   type ServerApprovalRecord,
   type UserRole,
 } from './db.ts';
+import type { CompanyStorage } from './database/storage.ts';
 import { hasCapability, type RoleCapability } from './auth.ts';
 import { sendExternalMessage, type ChannelId } from './channels.ts';
 import type { PermissionLevel, WorkflowActionType } from '../src/types/ai.ts';
@@ -31,7 +31,7 @@ export interface ToolDefinition {
     required?: string[];
   };
   execute: (
-    db: CompanyDatabase,
+    db: CompanyStorage,
     args: Record<string, unknown>,
     actor: ToolActor,
     workspaceId: string,
@@ -138,7 +138,7 @@ export class AgentToolRegistry {
   }
 
   async execute(params: {
-    db: CompanyDatabase;
+    db: CompanyStorage;
     name: string;
     args: Record<string, unknown>;
     actor: ToolActor;
@@ -163,7 +163,7 @@ export class AgentToolRegistry {
     // Scope idempotency keys strictly by workspaceId to prevent cross-tenant collisions
     const scopedIdemKey = params.idempotencyKey ? `${wsId}:${params.idempotencyKey}` : undefined;
     if (scopedIdemKey) {
-      const cached = params.db.getIdempotencyResult(scopedIdemKey, wsId);
+      const cached = await params.db.getIdempotencyResult(scopedIdemKey, wsId);
       if (cached) {
         return {
           ok: Boolean(cached.ok ?? true),
@@ -176,18 +176,16 @@ export class AgentToolRegistry {
     // Enforce RBAC capability when actor.role is provided
     const requiredCap: RoleCapability =
       tool.requiredCapability ??
-      (tool.category === 'automation'
-        ? tool.category === 'automation' && tool.permissionLevel === 'read'
-          ? 'read_data'
-          : 'manage_automations'
-        : tool.permissionLevel === 'sensitive'
-          ? 'execute_sensitive'
-          : tool.category === 'read'
-            ? 'read_data'
+      (tool.permissionLevel === 'read' || tool.permissionLevel === 'analyze'
+        ? 'read_data'
+        : tool.category === 'automation'
+          ? 'manage_automations'
+          : tool.permissionLevel === 'sensitive'
+            ? 'execute_sensitive'
             : 'write_records');
 
     if (params.actor.role && !hasCapability(params.actor.role, requiredCap)) {
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -224,11 +222,11 @@ export class AgentToolRegistry {
 
     // Server-side permission check (never bypassed by AI agent)
     const isWriteTool = tool.category !== 'read';
-    const decision = params.db.checkPolicy(tool.permissionLevel, wsId);
+    const decision = await params.db.checkPolicy(tool.permissionLevel, wsId);
     const pHash = canonicalHash({ tool: tool.name, args: params.args });
 
     if (decision === 'denied' && params.actor.type === 'agent') {
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -253,7 +251,7 @@ export class AgentToolRegistry {
 
     // Force human approval when policy requires approval and actor lacks bound approval
     if (isWriteTool && decision === 'approval' && !params.actor.bypassApproval && tool.name !== 'createApprovalRequest') {
-      const approval = params.db.createApproval({
+      const approval = await params.db.createApproval({
         workspaceId: wsId,
         source: 'tool',
         trigger: `tool:${tool.name}`,
@@ -272,7 +270,7 @@ export class AgentToolRegistry {
         payload: { toolName: tool.name, args: params.args },
       });
 
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -300,14 +298,14 @@ export class AgentToolRegistry {
         approval,
       };
       if (scopedIdemKey) {
-        params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: outcome.status, result: outcome.result });
+        await params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: outcome.status, result: outcome.result });
       }
       return outcome;
     }
 
     try {
       const result = await tool.execute(params.db, params.args, params.actor, wsId);
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -326,12 +324,12 @@ export class AgentToolRegistry {
         errorMessage: null,
       });
       if (scopedIdemKey) {
-        params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: 'executed', result });
+        await params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: 'executed', result });
       }
       return { ok: true, status: 'executed', result };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ошибка выполнения инструмента.';
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -365,8 +363,8 @@ export class AgentToolRegistry {
           status: { type: 'string', enum: ['active', 'prospect', 'paused'] },
         },
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const st = str(args.status);
         const matches = ws.clients.filter((c) => {
@@ -395,8 +393,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Получить полную карточку клиента по ID.',
       parameters: { type: 'object', properties: { clientId: { type: 'string' } }, required: ['clientId'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`Клиент ${str(args.clientId)} не найден.`);
         return { customer: client, entityId: client.id };
@@ -409,8 +407,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Сквозная история клиента: сделки, заказы, производство, платежи, документы, переписки и заметки.',
       parameters: { type: 'object', properties: { clientId: { type: 'string' } }, required: ['clientId'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const cid = str(args.clientId);
         const client = ws.clients.find((c) => c.id === cid);
         if (!client) throw new Error(`Клиент ${cid} не найден.`);
@@ -442,8 +440,8 @@ export class AgentToolRegistry {
           clientId: { type: 'string' },
         },
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const stage = str(args.stage);
         const cid = str(args.clientId);
@@ -463,8 +461,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Получить карточку сделки и связанного клиента/ответственного.',
       parameters: { type: 'object', properties: { dealId: { type: 'string' } }, required: ['dealId'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const deal = ws.deals.find((d) => d.id === str(args.dealId));
         if (!deal) throw new Error(`Сделка ${str(args.dealId)} не найдена.`);
         return {
@@ -482,8 +480,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Получить заказ по ID или номеру.',
       parameters: { type: 'object', properties: { orderIdOrNumber: { type: 'string' } }, required: ['orderIdOrNumber'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const key = str(args.orderIdOrNumber);
         const order = ws.orders.find((o) => o.id === key || o.number.toLowerCase() === key.toLowerCase());
         if (!order) throw new Error(`Заказ ${key} не найден.`);
@@ -497,8 +495,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Полный срез заказа: клиент, сделка, производство, ответственные, оплаты и документы.',
       parameters: { type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const oid = str(args.orderId);
         const order = ws.orders.find((o) => o.id === oid || o.number === oid);
         if (!order) throw new Error(`Заказ ${oid} не найден.`);
@@ -525,8 +523,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Список производственных заданий, готовность, сроки и статус ответственных инженеров.',
       parameters: { type: 'object', properties: { stage: { type: 'string' } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const stage = str(args.stage);
         const jobs = ws.productionJobs.filter((j) => (!stage ? true : j.stage === stage));
         return {
@@ -546,8 +544,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Загрузка сотрудников: статус (в штате/в отпуске), открытые задачи, активные сделки и производственные задания.',
       parameters: { type: 'object', properties: { employeeId: { type: 'string' } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const eid = str(args.employeeId);
         const list = ws.employees.filter((e) => (!eid ? true : e.id === eid));
         return {
@@ -578,8 +576,8 @@ export class AgentToolRegistry {
           moduleId: { type: 'string' },
         },
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const st = str(args.status);
         const pr = str(args.priority);
         const mod = str(args.moduleId);
@@ -599,8 +597,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Сводка финансов: выручка, расходы, чистая прибыль, плановые поступления и рентабельность.',
       parameters: { type: 'object', properties: {} },
-      execute: (db, _args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, _args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const completedIncome = ws.transactions.filter((t) => t.type === 'income' && t.status === 'completed').reduce((s, t) => s + t.amount, 0);
         const completedExpense = ws.transactions.filter((t) => t.type === 'expense' && t.status === 'completed').reduce((s, t) => s + t.amount, 0);
         const plannedIncome = ws.transactions.filter((t) => t.type === 'income' && t.status === 'planned').reduce((s, t) => s + t.amount, 0);
@@ -625,8 +623,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Общие ключевые метрики компании по продажам, заказам, производству, финансам, задачам и очереди одобрений.',
       parameters: { type: 'object', properties: {} },
-      execute: (db, _args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, _args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const completedIncome = ws.transactions.filter((t) => t.type === 'income' && t.status === 'completed').reduce((s, t) => s + t.amount, 0);
         const completedExpense = ws.transactions.filter((t) => t.type === 'expense' && t.status === 'completed').reduce((s, t) => s + t.amount, 0);
         return {
@@ -636,8 +634,8 @@ export class AgentToolRegistry {
           activeProductionJobsCount: ws.productionJobs.filter((j) => j.stage !== 'done').length,
           openTasksCount: ws.tasks.filter((t) => t.status !== 'done').length,
           netProfit: completedIncome - completedExpense,
-          pendingApprovalsCount: db.listApprovals(wsId, 'pending').length,
-          queueStats: db.getQueueStats(wsId),
+          pendingApprovalsCount: (await db.listApprovals(wsId, 'pending')).length,
+          queueStats: await db.getQueueStats(wsId),
         };
       },
     });
@@ -648,8 +646,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Поиск внутренних документов, договоров, счетов и спецификаций.',
       parameters: { type: 'object', properties: { query: { type: 'string' }, category: { type: 'string' } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const cat = str(args.category);
         const docs = ws.documents.filter((d) => {
@@ -667,8 +665,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Поиск подтверждённых знаний компании и операционной памяти Company AI.',
       parameters: { type: 'object', properties: { query: { type: 'string' }, kind: { type: 'string', enum: ['knowledge', 'operational', 'conversation'] } } },
-      execute: (db, args, _actor, wsId) => {
-        const records = db.listMemory({
+      execute: async (db, args, _actor, wsId) => {
+        const records = await db.listMemory({
           workspaceId: wsId,
           query: str(args.query) || undefined,
           kind: (str(args.kind) as 'knowledge' | 'operational' | 'conversation') || undefined,
@@ -699,8 +697,8 @@ export class AgentToolRegistry {
         },
         required: ['title'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const now = new Date().toISOString();
         const taskId = genId('tsk');
@@ -720,7 +718,7 @@ export class AgentToolRegistry {
           updatedAt: now,
         };
         ws.tasks = [newTask, ...ws.tasks];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, task: newTask, summary: `Создана задача «${newTask.title}».` };
       },
     });
@@ -741,8 +739,8 @@ export class AgentToolRegistry {
         },
         required: ['taskId'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const tid = str(args.taskId);
         const task = ws.tasks.find((t) => t.id === tid);
@@ -755,7 +753,7 @@ export class AgentToolRegistry {
         }
         if (str(args.description)) task.description = str(args.description, 1500);
         task.updatedAt = new Date().toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: tid, task, summary: `Задача «${task.title}» обновлена.` };
       },
     });
@@ -770,8 +768,8 @@ export class AgentToolRegistry {
         properties: { taskId: { type: 'string' }, assigneeId: { type: 'string' }, reasoning: { type: 'string' } },
         required: ['taskId', 'assigneeId'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const task = ws.tasks.find((t) => t.id === str(args.taskId));
         if (!task) throw new Error(`Задача ${str(args.taskId)} не найдена.`);
@@ -779,7 +777,7 @@ export class AgentToolRegistry {
         if (!emp) throw new Error(`Сотрудник ${str(args.assigneeId)} не найден.`);
         task.assigneeId = emp.id;
         task.updatedAt = new Date().toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: task.id, summary: `Задача «${task.title}» назначена сотруднику ${emp.name}.` };
       },
     });
@@ -794,8 +792,8 @@ export class AgentToolRegistry {
         properties: { clientId: { type: 'string' }, summary: { type: 'string' }, type: { type: 'string', enum: ['call', 'meeting', 'email', 'note'] } },
         required: ['clientId', 'summary'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`Клиент ${str(args.clientId)} не найден.`);
@@ -810,7 +808,7 @@ export class AgentToolRegistry {
           ...client.interactions,
         ];
         client.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: client.id, summary: `В карточку «${client.name}» добавлена заметка.` };
       },
     });
@@ -825,8 +823,8 @@ export class AgentToolRegistry {
         properties: { clientId: { type: 'string' }, title: { type: 'string' }, dueDate: { type: 'string' }, reasoning: { type: 'string' } },
         required: ['clientId', 'title'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`Клиент ${str(args.clientId)} не найден.`);
@@ -846,7 +844,7 @@ export class AgentToolRegistry {
           updatedAt: now,
         };
         ws.tasks = [task, ...ws.tasks];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, task, summary: `Создан follow-up «${task.title}» для ${client.name}.` };
       },
     });
@@ -861,8 +859,8 @@ export class AgentToolRegistry {
         properties: { dealId: { type: 'string' }, stage: { type: 'string', enum: VALID_DEAL_STAGES }, reasoning: { type: 'string' } },
         required: ['dealId', 'stage'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const deal = ws.deals.find((d) => d.id === str(args.dealId));
         if (!deal) throw new Error(`Сделка ${str(args.dealId)} не найдена.`);
@@ -871,7 +869,7 @@ export class AgentToolRegistry {
         const prevStage = deal.stage;
         deal.stage = stage;
         deal.updatedAt = new Date().toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: deal.id, summary: `Этап сделки «${deal.title}» изменён: ${prevStage} → ${stage}.` };
       },
     });
@@ -886,8 +884,8 @@ export class AgentToolRegistry {
         properties: { orderId: { type: 'string' }, status: { type: 'string', enum: VALID_ORDER_STATUSES }, reasoning: { type: 'string' } },
         required: ['orderId', 'status'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const order = ws.orders.find((o) => o.id === str(args.orderId));
         if (!order) throw new Error(`Заказ ${str(args.orderId)} не найден.`);
@@ -896,7 +894,7 @@ export class AgentToolRegistry {
         const prev = order.status;
         order.status = status;
         order.updatedAt = new Date().toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: order.id, summary: `Статус заказа ${order.number} изменён: ${prev} → ${status}.` };
       },
     });
@@ -917,12 +915,12 @@ export class AgentToolRegistry {
         },
         required: ['title', 'moduleId', 'reasoning'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const now = new Date().toISOString();
         const taskId = genId('tsk');
-        const mem = db.createMemory({
+        const mem = await db.createMemory({
           workspaceId: wsId,
           kind: 'operational',
           category: 'Выявленный риск',
@@ -949,7 +947,7 @@ export class AgentToolRegistry {
           },
           ...ws.tasks,
         ];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, memoryId: mem.id, summary: `Риск «${str(args.title)}» зафиксирован и передан в работу.` };
       },
     });
@@ -971,8 +969,8 @@ export class AgentToolRegistry {
         },
         required: ['title', 'description', 'reasoning', 'moduleId'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const apr = db.createApproval({
+      execute: async (db, args, _actor, wsId) => {
+        const apr = await db.createApproval({
           workspaceId: wsId,
           source: 'chat',
           trigger: 'Company AI',
@@ -996,8 +994,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Получить переписку с клиентом по ID диалога.',
       parameters: { type: 'object', properties: { conversationId: { type: 'string' } }, required: ['conversationId'] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`Диалог ${str(args.conversationId)} не найден.`);
         return { entityId: conv.id, conversation: conv };
@@ -1010,8 +1008,8 @@ export class AgentToolRegistry {
       permissionLevel: 'read',
       description: 'Поиск диалогов с клиентами по статусу или тексту.',
       parameters: { type: 'object', properties: { status: { type: 'string' }, query: { type: 'string' } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const st = str(args.status);
         const q = str(args.query).toLowerCase();
         const items = ws.ai.conversations.filter((c) => {
@@ -1048,8 +1046,8 @@ export class AgentToolRegistry {
         },
         required: ['conversationId', 'draftText'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`Диалог ${str(args.conversationId)} не найден.`);
@@ -1066,7 +1064,7 @@ export class AgentToolRegistry {
         });
         conv.status = 'waiting_approval';
         conv.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: conv.id, summary: `Черновик ответа сохранён в диалоге ${conv.id} (внешняя отправка не выполнялась).` };
       },
     });
@@ -1088,13 +1086,21 @@ export class AgentToolRegistry {
         required: ['conversationId', 'text'],
       },
       execute: async (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`Диалог ${str(args.conversationId)} не найден.`);
         const channelId: ChannelId = conv.channel === 'portal' ? 'crm_webhook' : (conv.channel as ChannelId);
         const client = ws.clients.find((c) => c.id === conv.clientId);
-        const recipient = str(args.recipient) || (channelId === 'email' ? client?.email || '' : conv.clientId);
+        const bindings = await db.listChannelBindings(wsId);
+        const boundExternalId = bindings.find((b) => b.channel === channelId && b.clientId === conv.clientId)?.externalId;
+        const recipient =
+          str(args.recipient) ||
+          (channelId === 'email'
+            ? client?.email || ''
+            : channelId === 'telegram' || channelId === 'whatsapp'
+              ? boundExternalId || (channelId === 'whatsapp' ? client?.phone?.replace(/[^\d]/g, '') || '' : '')
+              : conv.clientId);
 
         const delivery = await sendExternalMessage({
           channel: channelId,
@@ -1103,7 +1109,7 @@ export class AgentToolRegistry {
           text: str(args.text, 3000),
         });
 
-        db.recordMessageDelivery({
+        await db.recordMessageDelivery({
           workspaceId: wsId,
           channel: channelId,
           conversationId: conv.id,
@@ -1129,7 +1135,7 @@ export class AgentToolRegistry {
         });
         conv.status = delivery.deliveryStatus === 'failed' ? 'waiting_approval' : 'resolved';
         conv.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
 
         if (delivery.deliveryStatus === 'failed') {
           throw new Error(delivery.error || delivery.note);
@@ -1164,14 +1170,31 @@ export class AgentToolRegistry {
         },
         required: ['name', 'trigger', 'actionSummary'],
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const VALID_TRIGGERS = new Set([
+          'new_message',
+          'new_lead',
+          'deal_status_change',
+          'deal_inactivity',
+          'new_order',
+          'payment_received',
+          'payment_overdue',
+          'production_delay',
+          'task_overdue',
+          'customer_complaint',
+          'kpi_deviation',
+        ]);
+        const trigger = str(args.trigger);
+        if (!VALID_TRIGGERS.has(trigger)) {
+          throw new Error(`Неизвестный триггер автоматизации: ${trigger}.`);
+        }
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const rule = {
           id: genId('wf'),
           name: str(args.name, 140),
           description: str(args.description, 500) || str(args.actionSummary, 500),
-          trigger: str(args.trigger) as typeof ws.ai.workflowRules[number]['trigger'],
+          trigger: trigger as typeof ws.ai.workflowRules[number]['trigger'],
           enabled: true,
           permissionLevel: (str(args.permissionLevel) || 'write') as PermissionLevel,
           actionType: 'create_task' as WorkflowActionType,
@@ -1180,7 +1203,7 @@ export class AgentToolRegistry {
           executionCount: 0,
         };
         ws.ai.workflowRules.push(rule);
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: rule.id, rule, summary: `Создано правило автоматизации «${rule.name}».` };
       },
     });
@@ -1192,12 +1215,12 @@ export class AgentToolRegistry {
       requiredCapability: 'manage_automations',
       description: 'Включить правило автоматизации.',
       parameters: { type: 'object', properties: { ruleId: { type: 'string' } }, required: ['ruleId'] },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const rule = snap.state.ai.workflowRules.find((r) => r.id === str(args.ruleId));
         if (!rule) throw new Error(`Правило ${str(args.ruleId)} не найдено.`);
         rule.enabled = true;
-        db.saveWorkspace(snap.state, snap.version, wsId);
+        await db.saveWorkspace(snap.state, snap.version, wsId);
         return { entityId: rule.id, summary: `Правило «${rule.name}» включено.` };
       },
     });
@@ -1209,12 +1232,12 @@ export class AgentToolRegistry {
       requiredCapability: 'manage_automations',
       description: 'Отключить (поставить на паузу) правило автоматизации.',
       parameters: { type: 'object', properties: { ruleId: { type: 'string' } }, required: ['ruleId'] },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const rule = snap.state.ai.workflowRules.find((r) => r.id === str(args.ruleId));
         if (!rule) throw new Error(`Правило ${str(args.ruleId)} не найдено.`);
         rule.enabled = false;
-        db.saveWorkspace(snap.state, snap.version, wsId);
+        await db.saveWorkspace(snap.state, snap.version, wsId);
         return { entityId: rule.id, summary: `Правило «${rule.name}» поставлено на паузу.` };
       },
     });
@@ -1226,9 +1249,9 @@ export class AgentToolRegistry {
       requiredCapability: 'read_data',
       description: 'Получить журнал запусков автоматизаций и шагов выполнения.',
       parameters: { type: 'object', properties: { limit: { type: 'number' } } },
-      execute: (db, args, _actor, wsId) => {
+      execute: async (db, args, _actor, wsId) => {
         const limit = typeof args.limit === 'number' ? args.limit : 25;
-        return { runs: db.listWorkflowRuns(wsId, limit) };
+        return { runs: await db.listWorkflowRuns(wsId, limit) };
       },
     });
   }

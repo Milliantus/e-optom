@@ -14,6 +14,7 @@ import type {
   WorkflowActionType,
 } from '../src/types/ai.ts';
 import type { ModuleId, WorkspaceState } from '../src/types/business.ts';
+import type { CompanyStorage } from './database/storage.ts';
 
 export type UserRole = 'owner' | 'admin' | 'manager' | 'employee';
 export type MemoryKind = 'knowledge' | 'operational' | 'conversation';
@@ -167,12 +168,30 @@ export interface WorkspaceSnapshot {
   updatedAt: string;
 }
 
+export interface WebhookQuarantineRecord {
+  id: string;
+  channel: string;
+  externalMessageId: string;
+  senderExternalId: string;
+  reason: string;
+  payload: Record<string, unknown>;
+  receivedAt: string;
+}
+
 export class ConflictError extends Error {
   currentVersion: number;
   constructor(message: string, currentVersion: number) {
     super(message);
     this.name = 'ConflictError';
     this.currentVersion = currentVersion;
+  }
+}
+
+export class OwnerExistsError extends Error {
+  code = 'OWNER_ALREADY_EXISTS';
+  constructor(message = 'Владелец системы уже создан. Повторная инициализация заблокирована.') {
+    super(message);
+    this.name = 'OwnerExistsError';
   }
 }
 
@@ -247,7 +266,8 @@ export function validateWorkspaceState(candidate: unknown): candidate is Workspa
   return true;
 }
 
-export class CompanyDatabase {
+export class CompanyDatabase implements CompanyStorage {
+  readonly providerName = 'sqlite';
   readonly dbPath: string;
   private db: DatabaseSync;
 
@@ -404,11 +424,23 @@ export class CompanyDatabase {
       );
 
       CREATE TABLE IF NOT EXISTS provider_webhooks (
-        external_message_id TEXT PRIMARY KEY,
-        channel TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        external_message_id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, channel, external_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS webhook_quarantine (
+        id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        external_message_id TEXT NOT NULL,
+        sender_external_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
         received_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_quarantine_channel ON webhook_quarantine(channel, received_at DESC);
 
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -419,6 +451,7 @@ export class CompanyDatabase {
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(role) WHERE role = 'owner';
 
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -448,6 +481,7 @@ export class CompanyDatabase {
         created_at TEXT NOT NULL,
         UNIQUE(workspace_id, channel, external_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_bindings_lookup ON channel_bindings(channel, external_id);
 
       CREATE TABLE IF NOT EXISTS message_deliveries (
         id TEXT PRIMARY KEY,
@@ -463,7 +497,28 @@ export class CompanyDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_deliveries_ext_id ON message_deliveries(external_message_id);
       CREATE INDEX IF NOT EXISTS idx_deliveries_ws ON message_deliveries(workspace_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_ext ON message_deliveries(workspace_id, channel, external_message_id);
     `);
+
+    // Safe non-destructive migration for pre-existing provider_webhooks single-column PK
+    const pwDef = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='provider_webhooks'")
+      .get() as { sql?: string } | undefined;
+    if (pwDef?.sql && !pwDef.sql.includes('PRIMARY KEY (workspace_id, channel, external_message_id)')) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS provider_webhooks_v3 (
+          workspace_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          external_message_id TEXT NOT NULL,
+          received_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, channel, external_message_id)
+        );
+        INSERT OR IGNORE INTO provider_webhooks_v3 (workspace_id, channel, external_message_id, received_at)
+        SELECT workspace_id, channel, external_message_id, received_at FROM provider_webhooks;
+        DROP TABLE provider_webhooks;
+        ALTER TABLE provider_webhooks_v3 RENAME TO provider_webhooks;
+      `);
+    }
 
     // Safe additive column migrations for pre-existing SQLite databases
     this.ensureColumn('workspaces', 'name', "TEXT NOT NULL DEFAULT 'Основная компания'");
@@ -472,7 +527,7 @@ export class CompanyDatabase {
     this.ensureColumn('sessions', 'revoked_at', 'TEXT');
 
     const applied = this.db
-      .prepare('SELECT version FROM schema_migrations WHERE version = 2')
+      .prepare('SELECT version FROM schema_migrations WHERE version = 3')
       .get() as { version: number } | undefined;
     if (!applied) {
       this.db
@@ -481,6 +536,9 @@ export class CompanyDatabase {
       this.db
         .prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
         .run(2, 'security_rbac_leasing_approvals_channels_v2', new Date().toISOString());
+      this.db
+        .prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+        .run(3, 'p11_tenant_webhooks_quarantine_single_owner_v3', new Date().toISOString());
     }
   }
 
@@ -653,6 +711,20 @@ export class CompanyDatabase {
 
   // --- Workspace with Optimistic Concurrency & Backups ---
 
+  workspaceExists(workspaceId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 as ok FROM workspaces WHERE id = ?')
+      .get(workspaceId) as { ok: number } | undefined;
+    return Boolean(row);
+  }
+
+  listActiveWorkspaceIds(): string[] {
+    const rows = this.db
+      .prepare('SELECT id FROM workspaces ORDER BY id ASC')
+      .all() as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
   getWorkspace(workspaceId = DEFAULT_WORKSPACE_ID): WorkspaceSnapshot {
     const row = this.db
       .prepare('SELECT id, version, state_json, updated_at FROM workspaces WHERE id = ?')
@@ -683,8 +755,13 @@ export class CompanyDatabase {
       throw new Error('Некорректная структура WorkspaceState.');
     }
     const now = new Date().toISOString();
+    const authoritativeApprovals = this.listApprovals(workspaceId).map(toFrontendApproval);
     const payload: WorkspaceState = {
       ...state,
+      ai: {
+        ...state.ai,
+        approvals: authoritativeApprovals,
+      },
       lastUpdatedAt: now,
     };
 
@@ -694,8 +771,8 @@ export class CompanyDatabase {
 
     if (!current) {
       this.db
-        .prepare('INSERT INTO workspaces (id, version, state_json, updated_at) VALUES (?, ?, ?, ?)')
-        .run(workspaceId, 1, JSON.stringify(payload), now);
+        .prepare('INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES (?, ?, ?, ?, ?)')
+        .run(workspaceId, (state.company.name || 'Основная компания').slice(0, 120), 1, JSON.stringify(payload), now);
       return { workspaceId, version: 1, state: payload, updatedAt: now };
     }
 
@@ -708,8 +785,8 @@ export class CompanyDatabase {
 
     const nextVersion = current.version + 1;
     this.db
-      .prepare('UPDATE workspaces SET version = ?, state_json = ?, updated_at = ? WHERE id = ?')
-      .run(nextVersion, JSON.stringify(payload), now, workspaceId);
+      .prepare('UPDATE workspaces SET name = ?, version = ?, state_json = ?, updated_at = ? WHERE id = ?')
+      .run((state.company.name || 'Основная компания').slice(0, 120), nextVersion, JSON.stringify(payload), now, workspaceId);
 
     return { workspaceId, version: nextVersion, state: payload, updatedAt: now };
   }
@@ -745,7 +822,7 @@ export class CompanyDatabase {
     return this.getWorkspace(workspaceId);
   }
 
-  createBackup(reason: string, workspaceId = DEFAULT_WORKSPACE_ID): { id: string; version: number; createdAt: string; reason: string } {
+  createBackup(reason: string, workspaceId = DEFAULT_WORKSPACE_ID): { id: string; workspaceId: string; version: number; createdAt: string; reason: string } {
     const current = this.db
       .prepare('SELECT version, state_json FROM workspaces WHERE id = ?')
       .get(workspaceId) as { version: number; state_json: string } | undefined;
@@ -757,15 +834,17 @@ export class CompanyDatabase {
     this.db
       .prepare('INSERT INTO backups (id, workspace_id, version, reason, state_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, workspaceId, current.version, reason.slice(0, 160), current.state_json, now);
-    return { id, version: current.version, createdAt: now, reason };
+    return { id, workspaceId, version: current.version, createdAt: now, reason };
   }
 
-  listBackups(workspaceId = DEFAULT_WORKSPACE_ID): Array<{ id: string; version: number; reason: string; createdAt: string; sizeBytes: number }> {
+  listBackups(workspaceId = DEFAULT_WORKSPACE_ID, limit = 30): Array<{ id: string; workspaceId: string; version: number; reason: string; createdAt: string; sizeBytes: number }> {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     const rows = this.db
-      .prepare('SELECT id, version, reason, length(state_json) as size_bytes, created_at FROM backups WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 30')
-      .all(workspaceId) as Array<{ id: string; version: number; reason: string; size_bytes: number; created_at: string }>;
+      .prepare('SELECT id, version, reason, length(state_json) as size_bytes, created_at FROM backups WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(workspaceId, safeLimit) as Array<{ id: string; version: number; reason: string; size_bytes: number; created_at: string }>;
     return rows.map((r) => ({
       id: r.id,
+      workspaceId,
       version: r.version,
       reason: r.reason,
       sizeBytes: Number(r.size_bytes ?? 0),
@@ -840,13 +919,10 @@ export class CompanyDatabase {
       clauses.push('entity_id = ?');
       args.push(params.entityId);
     }
-    if (params.query?.trim()) {
-      const like = `%${params.query.trim().toLowerCase()}%`;
-      clauses.push('(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(category) LIKE ?)');
-      args.push(like, like, like);
-    }
     const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
-    args.push(limit);
+    const q = params.query?.trim().toLowerCase() || '';
+    const sqlLimit = q ? 200 : limit;
+    args.push(sqlLimit);
 
     const rows = this.db
       .prepare(
@@ -854,7 +930,16 @@ export class CompanyDatabase {
       )
       .all(...args) as Array<Record<string, unknown>>;
 
-    return rows.map(mapMemoryRow);
+    const mapped = rows.map(mapMemoryRow);
+    if (!q) return mapped;
+    return mapped
+      .filter(
+        (rec) =>
+          rec.title.toLowerCase().includes(q) ||
+          rec.content.toLowerCase().includes(q) ||
+          rec.category.toLowerCase().includes(q),
+      )
+      .slice(0, limit);
   }
 
   retrieveRelevantMemory(question: string, workspaceId = DEFAULT_WORKSPACE_ID, limit = 8): CompanyMemoryRecord[] {
@@ -1081,6 +1166,11 @@ export class CompanyDatabase {
     return rows.map(mapEventRow);
   }
 
+  getEventById(id: string): PersistentEventRecord | null {
+    const row = this.db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? mapEventRow(row) : null;
+  }
+
   getQueueStats(workspaceId = DEFAULT_WORKSPACE_ID): {
     pending: number;
     processing: number;
@@ -1224,19 +1314,24 @@ export class CompanyDatabase {
   markApprovalStatus(params: {
     id: string;
     workspaceId?: string;
-    expectedStatus: ServerApprovalStatus;
+    expectedStatus: ServerApprovalStatus | ServerApprovalStatus[];
     nextStatus: ServerApprovalStatus;
     resultMessage: string;
     decidedBy: string;
     executedOnce?: boolean;
   }): boolean {
     const setExec = params.executedOnce ? 1 : 0;
+    const expectedList = Array.isArray(params.expectedStatus)
+      ? params.expectedStatus
+      : [params.expectedStatus];
+    if (expectedList.length === 0) return false;
+    const statusPlaceholders = expectedList.map(() => '?').join(', ');
     const res = params.workspaceId
       ? this.db
           .prepare(
             `UPDATE approvals
              SET status = ?, result_message = ?, decided_by = ?, executed_once = CASE WHEN ? = 1 THEN 1 ELSE executed_once END, updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND status = ?`,
+             WHERE id = ? AND workspace_id = ? AND status IN (${statusPlaceholders})`,
           )
           .run(
             params.nextStatus,
@@ -1246,13 +1341,13 @@ export class CompanyDatabase {
             new Date().toISOString(),
             params.id,
             params.workspaceId,
-            params.expectedStatus,
+            ...expectedList,
           )
       : this.db
           .prepare(
             `UPDATE approvals
              SET status = ?, result_message = ?, decided_by = ?, executed_once = CASE WHEN ? = 1 THEN 1 ELSE executed_once END, updated_at = ?
-             WHERE id = ? AND status = ?`,
+             WHERE id = ? AND status IN (${statusPlaceholders})`,
           )
           .run(
             params.nextStatus,
@@ -1261,7 +1356,7 @@ export class CompanyDatabase {
             setExec,
             new Date().toISOString(),
             params.id,
-            params.expectedStatus,
+            ...expectedList,
           );
     return Number(res.changes ?? 0) === 1;
   }
@@ -1319,6 +1414,33 @@ export class CompanyDatabase {
         params.workspaceId,
       );
     return Number(res.changes ?? 0) === 1;
+  }
+
+  /**
+   * Moves approvals left stuck in `executing` (e.g. crash mid-execution) into
+   * `requires_manual_recovery` so they are never falsely marked `completed` and require explicit admin review.
+   */
+  recoverStuckExecutingApprovals(staleBeforeIso = new Date().toISOString(), workspaceId?: string): number {
+    const res = workspaceId
+      ? this.db
+          .prepare(
+            `UPDATE approvals
+             SET status = 'requires_manual_recovery',
+                 result_message = 'Выполнение прервано сбоем процесса (требуется ручная проверка).',
+                 updated_at = ?
+             WHERE workspace_id = ? AND status = 'executing' AND updated_at <= ?`,
+          )
+          .run(new Date().toISOString(), workspaceId, staleBeforeIso)
+      : this.db
+          .prepare(
+            `UPDATE approvals
+             SET status = 'requires_manual_recovery',
+                 result_message = 'Выполнение прервано сбоем процесса (требуется ручная проверка).',
+                 updated_at = ?
+             WHERE status = 'executing' AND updated_at <= ?`,
+          )
+          .run(new Date().toISOString(), staleBeforeIso);
+    return Number(res.changes ?? 0);
   }
 
   // --- Immutable Audit Log (append-only) ---
@@ -1394,9 +1516,58 @@ export class CompanyDatabase {
 
   registerWebhookMessage(externalMessageId: string, channel: string, workspaceId = DEFAULT_WORKSPACE_ID): boolean {
     const res = this.db
-      .prepare('INSERT OR IGNORE INTO provider_webhooks (external_message_id, channel, workspace_id, received_at) VALUES (?, ?, ?, ?)')
-      .run(externalMessageId, channel, workspaceId, new Date().toISOString());
+      .prepare('INSERT OR IGNORE INTO provider_webhooks (workspace_id, channel, external_message_id, received_at) VALUES (?, ?, ?, ?)')
+      .run(workspaceId, channel, externalMessageId, new Date().toISOString());
     return Number(res.changes ?? 0) === 1;
+  }
+
+  quarantineWebhookMessage(input: {
+    channel: string;
+    externalMessageId: string;
+    senderExternalId: string;
+    reason: string;
+    payload: Record<string, unknown>;
+  }): WebhookQuarantineRecord {
+    const id = genId('wq');
+    const receivedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO webhook_quarantine (id, channel, external_message_id, sender_external_id, reason, payload_json, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.channel,
+        input.externalMessageId.slice(0, 200),
+        input.senderExternalId.slice(0, 200),
+        input.reason.slice(0, 160),
+        JSON.stringify(input.payload ?? {}),
+        receivedAt,
+      );
+    return {
+      id,
+      channel: input.channel,
+      externalMessageId: input.externalMessageId,
+      senderExternalId: input.senderExternalId,
+      reason: input.reason,
+      payload: input.payload,
+      receivedAt,
+    };
+  }
+
+  listWebhookQuarantine(limit = 50): WebhookQuarantineRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM webhook_quarantine ORDER BY received_at DESC LIMIT ?')
+      .all(Math.min(Math.max(limit, 1), 200)) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      channel: String(r.channel),
+      externalMessageId: String(r.external_message_id),
+      senderExternalId: String(r.sender_external_id),
+      reason: String(r.reason),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+      receivedAt: String(r.received_at),
+    }));
   }
 
   // --- Channel Bindings & Message Delivery Tracking ---
@@ -1411,11 +1582,87 @@ export class CompanyDatabase {
       .run(genId('chb'), workspaceId, channel, externalId.trim(), clientId, new Date().toISOString());
   }
 
-  findClientByChannelExternalId(channel: string, externalId: string): { workspaceId: string; clientId: string } | null {
-    const row = this.db
-      .prepare('SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 1')
-      .get(channel, externalId.trim()) as { workspace_id: string; client_id: string } | undefined;
-    return row ? { workspaceId: row.workspace_id, clientId: row.client_id } : null;
+  findClientByChannelExternalId(
+    channel: string,
+    externalId: string,
+    workspaceId?: string,
+  ): { workspaceId: string; clientId: string } | null {
+    if (workspaceId) {
+      const row = this.db
+        .prepare('SELECT workspace_id, client_id FROM channel_bindings WHERE workspace_id = ? AND channel = ? AND external_id = ?')
+        .get(workspaceId, channel, externalId.trim()) as { workspace_id: string; client_id: string } | undefined;
+      return row ? { workspaceId: row.workspace_id, clientId: row.client_id } : null;
+    }
+    const rows = this.db
+      .prepare('SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 2')
+      .all(channel, externalId.trim()) as Array<{ workspace_id: string; client_id: string }>;
+    if (rows.length !== 1) return null;
+    return { workspaceId: rows[0].workspace_id, clientId: rows[0].client_id };
+  }
+
+  resolveWebhookTarget(params: {
+    channel: string;
+    senderExternalId: string;
+    explicitWorkspaceId?: string;
+    payloadClientId?: string;
+  }):
+    | { resolved: true; workspaceId: string; clientId: string | null; matchedBinding: boolean }
+    | { resolved: false; reason: 'unknown_workspace' | 'unbound_external_sender' | 'ambiguous_multi_tenant_sender' | 'client_mismatch' } {
+    if (params.explicitWorkspaceId) {
+      if (!this.workspaceExists(params.explicitWorkspaceId)) {
+        return { resolved: false, reason: 'unknown_workspace' };
+      }
+      const binding = this.findClientByChannelExternalId(
+        params.channel,
+        params.senderExternalId,
+        params.explicitWorkspaceId,
+      );
+      if (binding) {
+        if (params.payloadClientId && params.payloadClientId !== binding.clientId) {
+          return { resolved: false, reason: 'client_mismatch' };
+        }
+        return {
+          resolved: true,
+          workspaceId: binding.workspaceId,
+          clientId: binding.clientId,
+          matchedBinding: true,
+        };
+      }
+      if (params.payloadClientId) {
+        const ws = this.getWorkspace(params.explicitWorkspaceId).state;
+        const ownsClient = ws.clients.some((c) => c.id === params.payloadClientId);
+        if (!ownsClient) {
+          return { resolved: false, reason: 'client_mismatch' };
+        }
+        return {
+          resolved: true,
+          workspaceId: params.explicitWorkspaceId,
+          clientId: params.payloadClientId,
+          matchedBinding: false,
+        };
+      }
+      return { resolved: false, reason: 'unbound_external_sender' };
+    }
+
+    const matches = this.db
+      .prepare('SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 2')
+      .all(params.channel, params.senderExternalId.trim()) as Array<{ workspace_id: string; client_id: string }>;
+
+    if (matches.length === 0) {
+      return { resolved: false, reason: 'unbound_external_sender' };
+    }
+    if (matches.length > 1) {
+      return { resolved: false, reason: 'ambiguous_multi_tenant_sender' };
+    }
+    if (params.payloadClientId && params.payloadClientId !== matches[0].client_id) {
+      return { resolved: false, reason: 'client_mismatch' };
+    }
+    return {
+      resolved: true,
+      workspaceId: matches[0].workspace_id,
+      clientId: matches[0].client_id,
+      matchedBinding: true,
+    };
   }
 
   listChannelBindings(workspaceId: string): Array<{ id: string; channel: string; externalId: string; clientId: string; createdAt: string }> {
@@ -1437,11 +1684,36 @@ export class CompanyDatabase {
     return { id, ...input, createdAt: now, updatedAt: now };
   }
 
-  updateDeliveryStatusByExternalId(externalMessageId: string, status: MessageDeliveryRecord['status'], error?: string | null): boolean {
+  updateDeliveryStatusByExternalId(params: {
+    workspaceId?: string;
+    channel: string;
+    externalMessageId: string;
+    status: MessageDeliveryRecord['status'];
+    error?: string | null;
+  }): { updated: boolean; workspaceId?: string; reason: 'updated' | 'not_found' | 'ambiguous_workspace' } {
+    const extId = params.externalMessageId.trim();
+    if (!extId) return { updated: false, reason: 'not_found' };
+
+    let targetWs = params.workspaceId;
+    if (!targetWs) {
+      const owners = this.db
+        .prepare('SELECT DISTINCT workspace_id FROM message_deliveries WHERE channel = ? AND external_message_id = ? LIMIT 2')
+        .all(params.channel, extId) as Array<{ workspace_id: string }>;
+      if (owners.length === 0) return { updated: false, reason: 'not_found' };
+      if (owners.length > 1) return { updated: false, reason: 'ambiguous_workspace' };
+      targetWs = owners[0].workspace_id;
+    }
+
     const res = this.db
-      .prepare('UPDATE message_deliveries SET status = ?, error = COALESCE(?, error), updated_at = ? WHERE external_message_id = ?')
-      .run(status, error ?? null, new Date().toISOString(), externalMessageId);
-    return Number(res.changes ?? 0) > 0;
+      .prepare(
+        `UPDATE message_deliveries
+         SET status = ?, error = COALESCE(?, error), updated_at = ?
+         WHERE workspace_id = ? AND channel = ? AND external_message_id = ?`,
+      )
+      .run(params.status, params.error ?? null, new Date().toISOString(), targetWs, params.channel, extId);
+    return Number(res.changes ?? 0) > 0
+      ? { updated: true, workspaceId: targetWs, reason: 'updated' }
+      : { updated: false, reason: 'not_found' };
   }
 
   listMessageDeliveries(workspaceId: string, limit = 50): MessageDeliveryRecord[] {
@@ -1467,6 +1739,71 @@ export class CompanyDatabase {
   countUsers(): number {
     const row = this.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
     return Number(row.cnt ?? 0);
+  }
+
+  claimFirstOwner(input: {
+    email: string;
+    name: string;
+    password: string;
+    workspaceId?: string;
+    companyName?: string;
+  }): { user: DbUser; token: string } {
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const email = input.email.trim().toLowerCase();
+    const cleanName = input.name.trim().slice(0, 120);
+    const id = genId('usr');
+    const now = new Date().toISOString();
+    const passwordHash = hashPassword(input.password);
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const sessionHash = sha256(sessionToken);
+    const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const countRow = this.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
+      if (Number(countRow.cnt ?? 0) > 0) {
+        throw new OwnerExistsError();
+      }
+      const existingWs = this.db.prepare('SELECT id FROM workspaces WHERE id = ?').get(wsId) as { id: string } | undefined;
+      if (!existingWs) {
+        const seed = createSeedWorkspace();
+        seed.company.name = (input.companyName || 'Основная компания').slice(0, 120);
+        this.db
+          .prepare('INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES (?, ?, 1, ?, ?)')
+          .run(wsId, seed.company.name, JSON.stringify(seed), now);
+      } else if (input.companyName?.trim()) {
+        const snap = this.db.prepare('SELECT state_json FROM workspaces WHERE id = ?').get(wsId) as { state_json: string };
+        const st = JSON.parse(snap.state_json) as WorkspaceState;
+        st.company.name = input.companyName.trim().slice(0, 120);
+        this.db
+          .prepare('UPDATE workspaces SET name = ?, state_json = ?, updated_at = ? WHERE id = ?')
+          .run(st.company.name, JSON.stringify(st), now, wsId);
+      }
+
+      this.db
+        .prepare('INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(id, email, cleanName, 'owner', wsId, passwordHash, now);
+
+      this.db
+        .prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+        .run(sessionHash, id, sessionExpires, now);
+
+      this.db.exec('COMMIT');
+      return {
+        user: { id, email, name: cleanName, role: 'owner', workspaceId: wsId, createdAt: now },
+        token: sessionToken,
+      };
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback if transaction was not active
+      }
+      if (err instanceof Error && err.message.includes('idx_users_single_owner')) {
+        throw new OwnerExistsError();
+      }
+      throw err;
+    }
   }
 
   createUser(input: { email: string; name: string; password: string; role: UserRole; workspaceId?: string }): DbUser {
@@ -1656,7 +1993,9 @@ export class CompanyDatabase {
   }
 }
 
-function mapMemoryRow(r: Record<string, unknown>): CompanyMemoryRecord {
+export { CompanyDatabase as SQLiteCompanyStorage };
+
+export function mapMemoryRow(r: Record<string, unknown>): CompanyMemoryRecord {
   return {
     id: String(r.id),
     workspaceId: String(r.workspace_id),
@@ -1673,7 +2012,7 @@ function mapMemoryRow(r: Record<string, unknown>): CompanyMemoryRecord {
   };
 }
 
-function mapEventRow(r: Record<string, unknown>): PersistentEventRecord {
+export function mapEventRow(r: Record<string, unknown>): PersistentEventRecord {
   return {
     id: String(r.id),
     workspaceId: String(r.workspace_id),
@@ -1685,7 +2024,10 @@ function mapEventRow(r: Record<string, unknown>): PersistentEventRecord {
     moduleId: String(r.module_id),
     entityId: r.entity_id ? String(r.entity_id) : null,
     responsibleEmployeeId: r.responsible_employee_id ? String(r.responsible_employee_id) : null,
-    payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+    payload:
+      typeof r.payload_json === 'string'
+        ? (JSON.parse(r.payload_json) as Record<string, unknown>)
+        : ((r.payload_json as Record<string, unknown>) ?? {}),
     status: String(r.status) as QueueEventStatus,
     attempts: Number(r.attempts),
     maxAttempts: Number(r.max_attempts),
@@ -1696,7 +2038,7 @@ function mapEventRow(r: Record<string, unknown>): PersistentEventRecord {
   };
 }
 
-function mapApprovalRow(r: Record<string, unknown>): ServerApprovalRecord {
+export function mapApprovalRow(r: Record<string, unknown>): ServerApprovalRecord {
   return {
     id: String(r.id),
     workspaceId: String(r.workspace_id),

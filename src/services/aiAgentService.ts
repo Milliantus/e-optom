@@ -226,6 +226,30 @@ export async function createWorkspaceBackup(reason?: string): Promise<BackupEntr
   return res.json();
 }
 
+export async function createServerApproval(input: {
+  source?: 'chat' | 'workflow' | 'communication' | 'tool';
+  trigger?: string;
+  actionType: string;
+  permissionLevel: string;
+  title: string;
+  description: string;
+  reasoning: string;
+  moduleId: ModuleId;
+  targetEntityId?: string;
+  payload: Record<string, unknown>;
+}): Promise<{ id: string }> {
+  const res = await authFetch('/api/approvals', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' ? data.error : `Ошибка создания запроса одобрения (${res.status}).`);
+  }
+  return (data.approval ?? data.rawApproval) as { id: string };
+}
+
 export async function decideServerApproval(
   approvalId: string,
   decision: 'approve' | 'reject',
@@ -302,3 +326,20 @@ export async function verifySmtpChannel(): Promise<{ ok: boolean; state: string;
     detail: String(data.detail || data.error || 'Не удалось проверить SMTP.'),
   };
 }
+
+export async function verifyAllChannels(channel?: 'email' | 'telegram' | 'whatsapp' | 'crm_webhook'): Promise<{
+  checkedAt: string;
+  results: Record<string, { ok: boolean; state: string; detail: string }>;
+}> {
+  const res = await authFetch('/api/channels/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(channel ? { channel } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(typeof data.error === 'string' ? data.error : 'Ошибка проверки каналов.');
+  }
+  return data;
+}
+

@@ -1,5 +1,6 @@
 import type { GoogleGenAI } from '@google/genai';
-import { genId, canonicalHash, type CompanyDatabase, type UserRole } from './db.ts';
+import { genId, canonicalHash, type UserRole } from './db.ts';
+import type { CompanyStorage } from './database/storage.ts';
 import { agentToolRegistry } from './agentTools.ts';
 
 export type ToolLifecycleStatus =
@@ -55,7 +56,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  */
 export async function runCompanyAiOrchestrator(params: {
   ai: GoogleGenAI;
-  db: CompanyDatabase;
+  db: CompanyStorage;
   workspaceId: string;
   actorId: string;
   actorRole: UserRole;
@@ -77,7 +78,7 @@ export async function runCompanyAiOrchestrator(params: {
     .map((h) => `${h.role === 'assistant' ? 'Company AI' : 'Пользователь'}: ${String(h.content ?? '').slice(0, 400)}`)
     .join('\n');
 
-  const relevantMemory = params.db.retrieveRelevantMemory(params.question, params.workspaceId, 6);
+  const relevantMemory = await params.db.retrieveRelevantMemory(params.question, params.workspaceId, 6);
   const metricsRes = await agentToolRegistry.execute({
     db: params.db,
     name: 'getCompanyMetrics',

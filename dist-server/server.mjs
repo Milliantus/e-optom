@@ -1,9 +1,9 @@
 // server.ts
 import "dotenv/config";
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 import express from "express";
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
 
@@ -1306,6 +1306,13 @@ var ConflictError = class extends Error {
     this.currentVersion = currentVersion;
   }
 };
+var OwnerExistsError = class extends Error {
+  constructor(message = "\u0412\u043B\u0430\u0434\u0435\u043B\u0435\u0446 \u0441\u0438\u0441\u0442\u0435\u043C\u044B \u0443\u0436\u0435 \u0441\u043E\u0437\u0434\u0430\u043D. \u041F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u0438\u043D\u0438\u0446\u0438\u0430\u043B\u0438\u0437\u0430\u0446\u0438\u044F \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u0430.") {
+    super(message);
+    this.code = "OWNER_ALREADY_EXISTS";
+    this.name = "OwnerExistsError";
+  }
+};
 var DEFAULT_WORKSPACE_ID = "default-company";
 function sha256(input) {
   return crypto.createHash("sha256").update(input).digest("hex");
@@ -1367,6 +1374,7 @@ function validateWorkspaceState(candidate) {
 }
 var CompanyDatabase = class {
   constructor(customPath) {
+    this.providerName = "sqlite";
     this.dbPath = customPath || process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), "data", "company-os.sqlite");
     if (this.dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
@@ -1518,11 +1526,23 @@ var CompanyDatabase = class {
       );
 
       CREATE TABLE IF NOT EXISTS provider_webhooks (
-        external_message_id TEXT PRIMARY KEY,
-        channel TEXT NOT NULL,
         workspace_id TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        external_message_id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        PRIMARY KEY (workspace_id, channel, external_message_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS webhook_quarantine (
+        id TEXT PRIMARY KEY,
+        channel TEXT NOT NULL,
+        external_message_id TEXT NOT NULL,
+        sender_external_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
         received_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_quarantine_channel ON webhook_quarantine(channel, received_at DESC);
 
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -1533,6 +1553,7 @@ var CompanyDatabase = class {
         password_hash TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(role) WHERE role = 'owner';
 
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -1562,6 +1583,7 @@ var CompanyDatabase = class {
         created_at TEXT NOT NULL,
         UNIQUE(workspace_id, channel, external_id)
       );
+      CREATE INDEX IF NOT EXISTS idx_bindings_lookup ON channel_bindings(channel, external_id);
 
       CREATE TABLE IF NOT EXISTS message_deliveries (
         id TEXT PRIMARY KEY,
@@ -1577,15 +1599,33 @@ var CompanyDatabase = class {
       );
       CREATE INDEX IF NOT EXISTS idx_deliveries_ext_id ON message_deliveries(external_message_id);
       CREATE INDEX IF NOT EXISTS idx_deliveries_ws ON message_deliveries(workspace_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_ext ON message_deliveries(workspace_id, channel, external_message_id);
     `);
+    const pwDef = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='provider_webhooks'").get();
+    if (pwDef?.sql && !pwDef.sql.includes("PRIMARY KEY (workspace_id, channel, external_message_id)")) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS provider_webhooks_v3 (
+          workspace_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          external_message_id TEXT NOT NULL,
+          received_at TEXT NOT NULL,
+          PRIMARY KEY (workspace_id, channel, external_message_id)
+        );
+        INSERT OR IGNORE INTO provider_webhooks_v3 (workspace_id, channel, external_message_id, received_at)
+        SELECT workspace_id, channel, external_message_id, received_at FROM provider_webhooks;
+        DROP TABLE provider_webhooks;
+        ALTER TABLE provider_webhooks_v3 RENAME TO provider_webhooks;
+      `);
+    }
     this.ensureColumn("workspaces", "name", "TEXT NOT NULL DEFAULT '\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F'");
     this.ensureColumn("events", "lease_owner", "TEXT");
     this.ensureColumn("events", "lease_expires_at", "TEXT");
     this.ensureColumn("sessions", "revoked_at", "TEXT");
-    const applied = this.db.prepare("SELECT version FROM schema_migrations WHERE version = 2").get();
+    const applied = this.db.prepare("SELECT version FROM schema_migrations WHERE version = 3").get();
     if (!applied) {
       this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(1, "initial_company_os_schema", (/* @__PURE__ */ new Date()).toISOString());
       this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(2, "security_rbac_leasing_approvals_channels_v2", (/* @__PURE__ */ new Date()).toISOString());
+      this.db.prepare("INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(3, "p11_tenant_webhooks_quarantine_single_owner_v3", (/* @__PURE__ */ new Date()).toISOString());
     }
   }
   ensureColumn(table, column, definition) {
@@ -1737,6 +1777,14 @@ var CompanyDatabase = class {
     }
   }
   // --- Workspace with Optimistic Concurrency & Backups ---
+  workspaceExists(workspaceId) {
+    const row = this.db.prepare("SELECT 1 as ok FROM workspaces WHERE id = ?").get(workspaceId);
+    return Boolean(row);
+  }
+  listActiveWorkspaceIds() {
+    const rows = this.db.prepare("SELECT id FROM workspaces ORDER BY id ASC").all();
+    return rows.map((r) => String(r.id));
+  }
   getWorkspace(workspaceId = DEFAULT_WORKSPACE_ID) {
     const row = this.db.prepare("SELECT id, version, state_json, updated_at FROM workspaces WHERE id = ?").get(workspaceId);
     if (!row) {
@@ -1759,13 +1807,18 @@ var CompanyDatabase = class {
       throw new Error("\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u0430 WorkspaceState.");
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
+    const authoritativeApprovals = this.listApprovals(workspaceId).map(toFrontendApproval);
     const payload = {
       ...state,
+      ai: {
+        ...state.ai,
+        approvals: authoritativeApprovals
+      },
       lastUpdatedAt: now
     };
     const current = this.db.prepare("SELECT version FROM workspaces WHERE id = ?").get(workspaceId);
     if (!current) {
-      this.db.prepare("INSERT INTO workspaces (id, version, state_json, updated_at) VALUES (?, ?, ?, ?)").run(workspaceId, 1, JSON.stringify(payload), now);
+      this.db.prepare("INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES (?, ?, ?, ?, ?)").run(workspaceId, (state.company.name || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F").slice(0, 120), 1, JSON.stringify(payload), now);
       return { workspaceId, version: 1, state: payload, updatedAt: now };
     }
     if (typeof expectedVersion === "number" && current.version !== expectedVersion) {
@@ -1775,7 +1828,7 @@ var CompanyDatabase = class {
       );
     }
     const nextVersion = current.version + 1;
-    this.db.prepare("UPDATE workspaces SET version = ?, state_json = ?, updated_at = ? WHERE id = ?").run(nextVersion, JSON.stringify(payload), now, workspaceId);
+    this.db.prepare("UPDATE workspaces SET name = ?, version = ?, state_json = ?, updated_at = ? WHERE id = ?").run((state.company.name || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F").slice(0, 120), nextVersion, JSON.stringify(payload), now, workspaceId);
     return { workspaceId, version: nextVersion, state: payload, updatedAt: now };
   }
   ensureWorkspace(workspaceId, name, useEmptySeed = false) {
@@ -1811,12 +1864,14 @@ var CompanyDatabase = class {
     const id = genId("bkp");
     const now = (/* @__PURE__ */ new Date()).toISOString();
     this.db.prepare("INSERT INTO backups (id, workspace_id, version, reason, state_json, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, workspaceId, current.version, reason.slice(0, 160), current.state_json, now);
-    return { id, version: current.version, createdAt: now, reason };
+    return { id, workspaceId, version: current.version, createdAt: now, reason };
   }
-  listBackups(workspaceId = DEFAULT_WORKSPACE_ID) {
-    const rows = this.db.prepare("SELECT id, version, reason, length(state_json) as size_bytes, created_at FROM backups WHERE workspace_id = ? ORDER BY created_at DESC LIMIT 30").all(workspaceId);
+  listBackups(workspaceId = DEFAULT_WORKSPACE_ID, limit = 30) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db.prepare("SELECT id, version, reason, length(state_json) as size_bytes, created_at FROM backups WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?").all(workspaceId, safeLimit);
     return rows.map((r) => ({
       id: r.id,
+      workspaceId,
       version: r.version,
       reason: r.reason,
       sizeBytes: Number(r.size_bytes ?? 0),
@@ -1886,17 +1941,18 @@ var CompanyDatabase = class {
       clauses.push("entity_id = ?");
       args.push(params.entityId);
     }
-    if (params.query?.trim()) {
-      const like = `%${params.query.trim().toLowerCase()}%`;
-      clauses.push("(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(category) LIKE ?)");
-      args.push(like, like, like);
-    }
     const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
-    args.push(limit);
+    const q = params.query?.trim().toLowerCase() || "";
+    const sqlLimit = q ? 200 : limit;
+    args.push(sqlLimit);
     const rows = this.db.prepare(
       `SELECT * FROM company_memory WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT ?`
     ).all(...args);
-    return rows.map(mapMemoryRow);
+    const mapped = rows.map(mapMemoryRow);
+    if (!q) return mapped;
+    return mapped.filter(
+      (rec) => rec.title.toLowerCase().includes(q) || rec.content.toLowerCase().includes(q) || rec.category.toLowerCase().includes(q)
+    ).slice(0, limit);
   }
   retrieveRelevantMemory(question, workspaceId = DEFAULT_WORKSPACE_ID, limit = 8) {
     const tokens = question.toLowerCase().split(/[^a-zа-яё0-9]+/i).filter((t) => t.length >= 3).slice(0, 8);
@@ -2041,6 +2097,10 @@ var CompanyDatabase = class {
     const rows = this.db.prepare("SELECT * FROM events WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?").all(workspaceId, Math.min(Math.max(limit, 1), 200));
     return rows.map(mapEventRow);
   }
+  getEventById(id) {
+    const row = this.db.prepare("SELECT * FROM events WHERE id = ?").get(id);
+    return row ? mapEventRow(row) : null;
+  }
   getQueueStats(workspaceId = DEFAULT_WORKSPACE_ID) {
     const counts = this.db.prepare(
       `SELECT status, COUNT(*) as cnt FROM events WHERE workspace_id = ? GROUP BY status`
@@ -2137,10 +2197,13 @@ var CompanyDatabase = class {
   }
   markApprovalStatus(params) {
     const setExec = params.executedOnce ? 1 : 0;
+    const expectedList = Array.isArray(params.expectedStatus) ? params.expectedStatus : [params.expectedStatus];
+    if (expectedList.length === 0) return false;
+    const statusPlaceholders = expectedList.map(() => "?").join(", ");
     const res = params.workspaceId ? this.db.prepare(
       `UPDATE approvals
              SET status = ?, result_message = ?, decided_by = ?, executed_once = CASE WHEN ? = 1 THEN 1 ELSE executed_once END, updated_at = ?
-             WHERE id = ? AND workspace_id = ? AND status = ?`
+             WHERE id = ? AND workspace_id = ? AND status IN (${statusPlaceholders})`
     ).run(
       params.nextStatus,
       params.resultMessage.slice(0, 1e3),
@@ -2149,11 +2212,11 @@ var CompanyDatabase = class {
       (/* @__PURE__ */ new Date()).toISOString(),
       params.id,
       params.workspaceId,
-      params.expectedStatus
+      ...expectedList
     ) : this.db.prepare(
       `UPDATE approvals
              SET status = ?, result_message = ?, decided_by = ?, executed_once = CASE WHEN ? = 1 THEN 1 ELSE executed_once END, updated_at = ?
-             WHERE id = ? AND status = ?`
+             WHERE id = ? AND status IN (${statusPlaceholders})`
     ).run(
       params.nextStatus,
       params.resultMessage.slice(0, 1e3),
@@ -2161,7 +2224,7 @@ var CompanyDatabase = class {
       setExec,
       (/* @__PURE__ */ new Date()).toISOString(),
       params.id,
-      params.expectedStatus
+      ...expectedList
     );
     return Number(res.changes ?? 0) === 1;
   }
@@ -2199,6 +2262,26 @@ var CompanyDatabase = class {
       params.workspaceId
     );
     return Number(res.changes ?? 0) === 1;
+  }
+  /**
+   * Moves approvals left stuck in `executing` (e.g. crash mid-execution) into
+   * `requires_manual_recovery` so they are never falsely marked `completed` and require explicit admin review.
+   */
+  recoverStuckExecutingApprovals(staleBeforeIso = (/* @__PURE__ */ new Date()).toISOString(), workspaceId) {
+    const res = workspaceId ? this.db.prepare(
+      `UPDATE approvals
+             SET status = 'requires_manual_recovery',
+                 result_message = '\u0412\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043E \u0441\u0431\u043E\u0435\u043C \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0440\u0443\u0447\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430).',
+                 updated_at = ?
+             WHERE workspace_id = ? AND status = 'executing' AND updated_at <= ?`
+    ).run((/* @__PURE__ */ new Date()).toISOString(), workspaceId, staleBeforeIso) : this.db.prepare(
+      `UPDATE approvals
+             SET status = 'requires_manual_recovery',
+                 result_message = '\u0412\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043E \u0441\u0431\u043E\u0435\u043C \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0440\u0443\u0447\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430).',
+                 updated_at = ?
+             WHERE status = 'executing' AND updated_at <= ?`
+    ).run((/* @__PURE__ */ new Date()).toISOString(), staleBeforeIso);
+    return Number(res.changes ?? 0);
   }
   // --- Immutable Audit Log (append-only) ---
   appendAudit(entry) {
@@ -2258,8 +2341,45 @@ var CompanyDatabase = class {
     this.db.prepare("INSERT OR IGNORE INTO idempotency_keys (key, workspace_id, result_json, created_at) VALUES (?, ?, ?, ?)").run(key, workspaceId, JSON.stringify(result), (/* @__PURE__ */ new Date()).toISOString());
   }
   registerWebhookMessage(externalMessageId, channel, workspaceId = DEFAULT_WORKSPACE_ID) {
-    const res = this.db.prepare("INSERT OR IGNORE INTO provider_webhooks (external_message_id, channel, workspace_id, received_at) VALUES (?, ?, ?, ?)").run(externalMessageId, channel, workspaceId, (/* @__PURE__ */ new Date()).toISOString());
+    const res = this.db.prepare("INSERT OR IGNORE INTO provider_webhooks (workspace_id, channel, external_message_id, received_at) VALUES (?, ?, ?, ?)").run(workspaceId, channel, externalMessageId, (/* @__PURE__ */ new Date()).toISOString());
     return Number(res.changes ?? 0) === 1;
+  }
+  quarantineWebhookMessage(input) {
+    const id = genId("wq");
+    const receivedAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.db.prepare(
+      `INSERT INTO webhook_quarantine (id, channel, external_message_id, sender_external_id, reason, payload_json, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      input.channel,
+      input.externalMessageId.slice(0, 200),
+      input.senderExternalId.slice(0, 200),
+      input.reason.slice(0, 160),
+      JSON.stringify(input.payload ?? {}),
+      receivedAt
+    );
+    return {
+      id,
+      channel: input.channel,
+      externalMessageId: input.externalMessageId,
+      senderExternalId: input.senderExternalId,
+      reason: input.reason,
+      payload: input.payload,
+      receivedAt
+    };
+  }
+  listWebhookQuarantine(limit = 50) {
+    const rows = this.db.prepare("SELECT * FROM webhook_quarantine ORDER BY received_at DESC LIMIT ?").all(Math.min(Math.max(limit, 1), 200));
+    return rows.map((r) => ({
+      id: String(r.id),
+      channel: String(r.channel),
+      externalMessageId: String(r.external_message_id),
+      senderExternalId: String(r.sender_external_id),
+      reason: String(r.reason),
+      payload: JSON.parse(String(r.payload_json)),
+      receivedAt: String(r.received_at)
+    }));
   }
   // --- Channel Bindings & Message Delivery Tracking ---
   bindChannelClient(workspaceId, channel, externalId, clientId) {
@@ -2269,9 +2389,67 @@ var CompanyDatabase = class {
          ON CONFLICT(workspace_id, channel, external_id) DO UPDATE SET client_id = excluded.client_id`
     ).run(genId("chb"), workspaceId, channel, externalId.trim(), clientId, (/* @__PURE__ */ new Date()).toISOString());
   }
-  findClientByChannelExternalId(channel, externalId) {
-    const row = this.db.prepare("SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 1").get(channel, externalId.trim());
-    return row ? { workspaceId: row.workspace_id, clientId: row.client_id } : null;
+  findClientByChannelExternalId(channel, externalId, workspaceId) {
+    if (workspaceId) {
+      const row = this.db.prepare("SELECT workspace_id, client_id FROM channel_bindings WHERE workspace_id = ? AND channel = ? AND external_id = ?").get(workspaceId, channel, externalId.trim());
+      return row ? { workspaceId: row.workspace_id, clientId: row.client_id } : null;
+    }
+    const rows = this.db.prepare("SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 2").all(channel, externalId.trim());
+    if (rows.length !== 1) return null;
+    return { workspaceId: rows[0].workspace_id, clientId: rows[0].client_id };
+  }
+  resolveWebhookTarget(params) {
+    if (params.explicitWorkspaceId) {
+      if (!this.workspaceExists(params.explicitWorkspaceId)) {
+        return { resolved: false, reason: "unknown_workspace" };
+      }
+      const binding = this.findClientByChannelExternalId(
+        params.channel,
+        params.senderExternalId,
+        params.explicitWorkspaceId
+      );
+      if (binding) {
+        if (params.payloadClientId && params.payloadClientId !== binding.clientId) {
+          return { resolved: false, reason: "client_mismatch" };
+        }
+        return {
+          resolved: true,
+          workspaceId: binding.workspaceId,
+          clientId: binding.clientId,
+          matchedBinding: true
+        };
+      }
+      if (params.payloadClientId) {
+        const ws = this.getWorkspace(params.explicitWorkspaceId).state;
+        const ownsClient = ws.clients.some((c) => c.id === params.payloadClientId);
+        if (!ownsClient) {
+          return { resolved: false, reason: "client_mismatch" };
+        }
+        return {
+          resolved: true,
+          workspaceId: params.explicitWorkspaceId,
+          clientId: params.payloadClientId,
+          matchedBinding: false
+        };
+      }
+      return { resolved: false, reason: "unbound_external_sender" };
+    }
+    const matches = this.db.prepare("SELECT workspace_id, client_id FROM channel_bindings WHERE channel = ? AND external_id = ? LIMIT 2").all(params.channel, params.senderExternalId.trim());
+    if (matches.length === 0) {
+      return { resolved: false, reason: "unbound_external_sender" };
+    }
+    if (matches.length > 1) {
+      return { resolved: false, reason: "ambiguous_multi_tenant_sender" };
+    }
+    if (params.payloadClientId && params.payloadClientId !== matches[0].client_id) {
+      return { resolved: false, reason: "client_mismatch" };
+    }
+    return {
+      resolved: true,
+      workspaceId: matches[0].workspace_id,
+      clientId: matches[0].client_id,
+      matchedBinding: true
+    };
   }
   listChannelBindings(workspaceId) {
     const rows = this.db.prepare("SELECT id, channel, external_id, client_id, created_at FROM channel_bindings WHERE workspace_id = ? ORDER BY created_at DESC").all(workspaceId);
@@ -2286,9 +2464,22 @@ var CompanyDatabase = class {
     ).run(id, input.workspaceId, input.channel, input.conversationId, input.recipient, input.status, input.externalMessageId, input.error, now, now);
     return { id, ...input, createdAt: now, updatedAt: now };
   }
-  updateDeliveryStatusByExternalId(externalMessageId, status, error) {
-    const res = this.db.prepare("UPDATE message_deliveries SET status = ?, error = COALESCE(?, error), updated_at = ? WHERE external_message_id = ?").run(status, error ?? null, (/* @__PURE__ */ new Date()).toISOString(), externalMessageId);
-    return Number(res.changes ?? 0) > 0;
+  updateDeliveryStatusByExternalId(params) {
+    const extId = params.externalMessageId.trim();
+    if (!extId) return { updated: false, reason: "not_found" };
+    let targetWs = params.workspaceId;
+    if (!targetWs) {
+      const owners = this.db.prepare("SELECT DISTINCT workspace_id FROM message_deliveries WHERE channel = ? AND external_message_id = ? LIMIT 2").all(params.channel, extId);
+      if (owners.length === 0) return { updated: false, reason: "not_found" };
+      if (owners.length > 1) return { updated: false, reason: "ambiguous_workspace" };
+      targetWs = owners[0].workspace_id;
+    }
+    const res = this.db.prepare(
+      `UPDATE message_deliveries
+         SET status = ?, error = COALESCE(?, error), updated_at = ?
+         WHERE workspace_id = ? AND channel = ? AND external_message_id = ?`
+    ).run(params.status, params.error ?? null, (/* @__PURE__ */ new Date()).toISOString(), targetWs, params.channel, extId);
+    return Number(res.changes ?? 0) > 0 ? { updated: true, workspaceId: targetWs, reason: "updated" } : { updated: false, reason: "not_found" };
   }
   listMessageDeliveries(workspaceId, limit = 50) {
     const rows = this.db.prepare("SELECT * FROM message_deliveries WHERE workspace_id = ? ORDER BY created_at DESC LIMIT ?").all(workspaceId, Math.min(Math.max(limit, 1), 200));
@@ -2309,6 +2500,51 @@ var CompanyDatabase = class {
   countUsers() {
     const row = this.db.prepare("SELECT COUNT(*) as cnt FROM users").get();
     return Number(row.cnt ?? 0);
+  }
+  claimFirstOwner(input) {
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const email = input.email.trim().toLowerCase();
+    const cleanName = input.name.trim().slice(0, 120);
+    const id = genId("usr");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const passwordHash = hashPassword(input.password);
+    const sessionToken = crypto.randomBytes(32).toString("hex");
+    const sessionHash = sha256(sessionToken);
+    const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1e3).toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const countRow = this.db.prepare("SELECT COUNT(*) as cnt FROM users").get();
+      if (Number(countRow.cnt ?? 0) > 0) {
+        throw new OwnerExistsError();
+      }
+      const existingWs = this.db.prepare("SELECT id FROM workspaces WHERE id = ?").get(wsId);
+      if (!existingWs) {
+        const seed = createSeedWorkspace();
+        seed.company.name = (input.companyName || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F").slice(0, 120);
+        this.db.prepare("INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES (?, ?, 1, ?, ?)").run(wsId, seed.company.name, JSON.stringify(seed), now);
+      } else if (input.companyName?.trim()) {
+        const snap = this.db.prepare("SELECT state_json FROM workspaces WHERE id = ?").get(wsId);
+        const st = JSON.parse(snap.state_json);
+        st.company.name = input.companyName.trim().slice(0, 120);
+        this.db.prepare("UPDATE workspaces SET name = ?, state_json = ?, updated_at = ? WHERE id = ?").run(st.company.name, JSON.stringify(st), now, wsId);
+      }
+      this.db.prepare("INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, email, cleanName, "owner", wsId, passwordHash, now);
+      this.db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)").run(sessionHash, id, sessionExpires, now);
+      this.db.exec("COMMIT");
+      return {
+        user: { id, email, name: cleanName, role: "owner", workspaceId: wsId, createdAt: now },
+        token: sessionToken
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      if (err instanceof Error && err.message.includes("idx_users_single_owner")) {
+        throw new OwnerExistsError();
+      }
+      throw err;
+    }
   }
   createUser(input) {
     const email = input.email.trim().toLowerCase();
@@ -2481,7 +2717,7 @@ function mapEventRow(r) {
     moduleId: String(r.module_id),
     entityId: r.entity_id ? String(r.entity_id) : null,
     responsibleEmployeeId: r.responsible_employee_id ? String(r.responsible_employee_id) : null,
-    payload: JSON.parse(String(r.payload_json)),
+    payload: typeof r.payload_json === "string" ? JSON.parse(r.payload_json) : r.payload_json ?? {},
     status: String(r.status),
     attempts: Number(r.attempts),
     maxAttempts: Number(r.max_attempts),
@@ -2609,17 +2845,18 @@ function requireAuth(db) {
       });
       return;
     }
-    const user = db.getUserBySessionToken(token);
-    if (!user) {
-      res.status(401).json({
-        error: "\u0421\u0435\u0441\u0441\u0438\u044F \u043D\u0435\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0442\u0435\u043B\u044C\u043D\u0430 \u0438\u043B\u0438 \u0438\u0441\u0442\u0435\u043A\u043B\u0430. \u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
-        code: "SESSION_INVALID"
-      });
-      return;
-    }
-    req.authUser = user;
-    req.authToken = token;
-    next();
+    Promise.resolve(db.getUserBySessionToken(token)).then((user) => {
+      if (!user) {
+        res.status(401).json({
+          error: "\u0421\u0435\u0441\u0441\u0438\u044F \u043D\u0435\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0442\u0435\u043B\u044C\u043D\u0430 \u0438\u043B\u0438 \u0438\u0441\u0442\u0435\u043A\u043B\u0430. \u0412\u043E\u0439\u0434\u0438\u0442\u0435 \u0441\u043D\u043E\u0432\u0430.",
+          code: "SESSION_INVALID"
+        });
+        return;
+      }
+      req.authUser = user;
+      req.authToken = token;
+      next();
+    }).catch(next);
   };
 }
 function requireCapability(capability) {
@@ -2648,16 +2885,71 @@ function getVerifiedUser(req) {
 }
 function verifyOwnerSetupToken(providedToken) {
   const configured = process.env.OWNER_SETUP_TOKEN?.trim();
+  const isProd = process.env.NODE_ENV === "production";
   if (!configured) {
+    if (isProd) {
+      return {
+        allowed: false,
+        code: "SETUP_TOKEN_REQUIRED_IN_PROD",
+        reason: "\u0412 production-\u0440\u0435\u0436\u0438\u043C\u0435 (NODE_ENV=production) \u043F\u0435\u0440\u0435\u043C\u0435\u043D\u043D\u0430\u044F OWNER_SETUP_TOKEN \u043E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u0430 \u0434\u043B\u044F \u043F\u0435\u0440\u0432\u043E\u043D\u0430\u0447\u0430\u043B\u044C\u043D\u043E\u0433\u043E \u0441\u043E\u0437\u0434\u0430\u043D\u0438\u044F \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430."
+      };
+    }
     return { allowed: true };
   }
   if (!providedToken || !constantTimeEqual(providedToken.trim(), configured)) {
     return {
       allowed: false,
+      code: "SETUP_TOKEN_INVALID",
       reason: "\u0422\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u044B\u0439 OWNER_SETUP_TOKEN \u0434\u043B\u044F \u043F\u0435\u0440\u0432\u043E\u043D\u0430\u0447\u0430\u043B\u044C\u043D\u043E\u0439 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0438 \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430."
     };
   }
   return { allowed: true };
+}
+function rejectIdentitySpoofing(req, res, next) {
+  const user = req.authUser;
+  if (!user) {
+    next();
+    return;
+  }
+  const spoofHeaders = ["x-actor-id", "x-user-role", "x-role", "x-workspace-id", "x-permission-level", "x-bypass-approval"];
+  for (const h of spoofHeaders) {
+    const val = req.headers[h];
+    if (typeof val === "string" && val.trim() !== "") {
+      res.status(403).json({
+        error: `\u041F\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0441\u043B\u0443\u0436\u0435\u0431\u043D\u043E\u0433\u043E \u0437\u0430\u0433\u043E\u043B\u043E\u0432\u043A\u0430 ${h} \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u0430: \u043B\u0438\u0447\u043D\u043E\u0441\u0442\u044C \u0438 \u0440\u043E\u043B\u044C \u043E\u043F\u0440\u0435\u0434\u0435\u043B\u044F\u044E\u0442\u0441\u044F \u0442\u043E\u043B\u044C\u043A\u043E \u0441\u0435\u0440\u0432\u0435\u0440\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0435\u0439.`,
+        code: "IDENTITY_SPOOFING_BLOCKED"
+      });
+      return;
+    }
+  }
+  const q = req.query;
+  for (const key of ["actorId", "actorRole", "role", "workspaceId", "bypassApproval"]) {
+    if (typeof q?.[key] === "string" && q[key].trim() !== "") {
+      res.status(403).json({
+        error: `\u041F\u043E\u0434\u043C\u0435\u043D\u0430 \u043F\u0430\u0440\u0430\u043C\u0435\u0442\u0440\u0430 ${key} \u0447\u0435\u0440\u0435\u0437 query-\u0441\u0442\u0440\u043E\u043A\u0443 \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u0430.`,
+        code: "IDENTITY_SPOOFING_BLOCKED"
+      });
+      return;
+    }
+  }
+  const body = req.body && typeof req.body === "object" ? req.body : null;
+  if (body) {
+    if (typeof body.workspaceId === "string" && body.workspaceId.trim() && body.workspaceId.trim() !== user.workspaceId) {
+      res.status(403).json({
+        error: "\u041F\u043E\u043F\u044B\u0442\u043A\u0430 \u043F\u043E\u0434\u043C\u0435\u043D\u044B workspaceId \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u0430.",
+        code: "WORKSPACE_SPOOFING_BLOCKED"
+      });
+      return;
+    }
+    if (typeof body.actorId === "string" || typeof body.actorRole === "string" || body.bypassApproval !== void 0) {
+      res.status(403).json({
+        error: "\u041F\u0435\u0440\u0435\u0434\u0430\u0447\u0430 actorId / actorRole / bypassApproval \u043E\u0442 \u043A\u043B\u0438\u0435\u043D\u0442\u0430 \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u0430.",
+        code: "IDENTITY_SPOOFING_BLOCKED"
+      });
+      return;
+    }
+  }
+  next();
 }
 function createLoginRateLimiter(maxAttempts = 8, windowMs = 15 * 6e4) {
   const buckets = /* @__PURE__ */ new Map();
@@ -2704,13 +2996,23 @@ function getSmtpConfig() {
   if (!host || !user || !pass) return null;
   return { host, port, secure, user, pass, from };
 }
+function getWhatsAppConfig() {
+  const token = process.env.WHATSAPP_API_TOKEN?.trim() || process.env.WHATSAPP_TOKEN?.trim() || process.env.WHATSAPP_ACCESS_TOKEN?.trim() || "";
+  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || "";
+  if (!token || !phoneId) return null;
+  return { token, phoneId };
+}
 var cachedSmtpHealth = null;
+var cachedTelegramHealth = null;
+var cachedWhatsAppHealth = null;
 function getChannelStatuses() {
   const smtp = getSmtpConfig();
   const tgOk = Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim());
-  const waOk = Boolean(process.env.WHATSAPP_API_TOKEN?.trim() && process.env.WHATSAPP_PHONE_NUMBER_ID?.trim());
+  const wa = getWhatsAppConfig();
   const crmOk = Boolean(process.env.CRM_WEBHOOK_SECRET?.trim());
   const emailState = !smtp ? "disconnected" : cachedSmtpHealth && Date.now() - cachedSmtpHealth.checkedAt < 10 * 6e4 ? cachedSmtpHealth.state : "configured";
+  const tgState = !tgOk ? "disconnected" : cachedTelegramHealth && Date.now() - cachedTelegramHealth.checkedAt < 10 * 6e4 ? cachedTelegramHealth.state : "configured";
+  const waState = !wa ? "disconnected" : cachedWhatsAppHealth && Date.now() - cachedWhatsAppHealth.checkedAt < 10 * 6e4 ? cachedWhatsAppHealth.state : "configured";
   return [
     {
       id: "email",
@@ -2724,15 +3026,17 @@ function getChannelStatuses() {
       id: "telegram",
       name: "Telegram Bot API",
       configured: tgOk,
-      state: tgOk ? "configured" : "disconnected",
-      details: tgOk ? process.env.TELEGRAM_WEBHOOK_SECRET?.trim() ? "\u0422\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u0438 \u0441\u0435\u043A\u0440\u0435\u0442 webhook \u0437\u0430\u0434\u0430\u043D\u044B" : "\u0422\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u0437\u0430\u0434\u0430\u043D (TELEGRAM_WEBHOOK_SECRET \u043D\u0435 \u0437\u0430\u0434\u0430\u043D \u2014 \u0432\u0445\u043E\u0434\u044F\u0449\u0438\u0439 webhook \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D)" : "\u041D\u0435 \u0437\u0430\u0434\u0430\u043D TELEGRAM_BOT_TOKEN"
+      state: tgState,
+      details: !tgOk ? "\u041D\u0435 \u0437\u0430\u0434\u0430\u043D TELEGRAM_BOT_TOKEN" : tgState === "connected" && cachedTelegramHealth?.detail ? cachedTelegramHealth.detail : tgState === "error" ? `\u041E\u0448\u0438\u0431\u043A\u0430 Telegram API: ${cachedTelegramHealth?.error || "\u043F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0442\u043E\u043A\u0435\u043D"}` : process.env.TELEGRAM_WEBHOOK_SECRET?.trim() ? "\u0422\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u0438 \u0441\u0435\u043A\u0440\u0435\u0442 webhook \u0437\u0430\u0434\u0430\u043D\u044B (\u0436\u0438\u0432\u043E\u0439 getMe \u0435\u0449\u0451 \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D)" : "\u0422\u043E\u043A\u0435\u043D \u0431\u043E\u0442\u0430 \u0437\u0430\u0434\u0430\u043D (TELEGRAM_WEBHOOK_SECRET \u043D\u0435 \u0437\u0430\u0434\u0430\u043D \u2014 \u0432\u0445\u043E\u0434\u044F\u0449\u0438\u0439 webhook \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D)",
+      lastError: tgState === "error" ? cachedTelegramHealth?.error : void 0
     },
     {
       id: "whatsapp",
       name: "WhatsApp Business Cloud API",
-      configured: waOk,
-      state: waOk ? "configured" : "disconnected",
-      details: waOk ? process.env.WHATSAPP_APP_SECRET?.trim() ? "\u0422\u043E\u043A\u0435\u043D, Phone ID \u0438 App Secret \u0437\u0430\u0434\u0430\u043D\u044B" : "\u0422\u043E\u043A\u0435\u043D \u0438 Phone ID \u0437\u0430\u0434\u0430\u043D\u044B (WHATSAPP_APP_SECRET \u043D\u0435 \u0437\u0430\u0434\u0430\u043D \u2014 \u0432\u0445\u043E\u0434\u044F\u0449\u0438\u0439 webhook \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D)" : "\u041D\u0435 \u0437\u0430\u0434\u0430\u043D\u044B WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID"
+      configured: Boolean(wa),
+      state: waState,
+      details: !wa ? "\u041D\u0435 \u0437\u0430\u0434\u0430\u043D\u044B WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID" : waState === "connected" && cachedWhatsAppHealth?.detail ? cachedWhatsAppHealth.detail : waState === "error" ? `\u041E\u0448\u0438\u0431\u043A\u0430 WhatsApp Cloud API: ${cachedWhatsAppHealth?.error || "\u043F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 \u0442\u043E\u043A\u0435\u043D \u0438 Phone ID"}` : process.env.WHATSAPP_APP_SECRET?.trim() ? "\u0422\u043E\u043A\u0435\u043D, Phone ID \u0438 App Secret \u0437\u0430\u0434\u0430\u043D\u044B (\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430 Graph API \u0435\u0449\u0451 \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0430)" : "\u0422\u043E\u043A\u0435\u043D \u0438 Phone ID \u0437\u0430\u0434\u0430\u043D\u044B (WHATSAPP_APP_SECRET \u043D\u0435 \u0437\u0430\u0434\u0430\u043D \u2014 \u0432\u0445\u043E\u0434\u044F\u0449\u0438\u0439 webhook \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D)",
+      lastError: waState === "error" ? cachedWhatsAppHealth?.error : void 0
     },
     {
       id: "crm_webhook",
@@ -2886,6 +3190,89 @@ async function verifySmtpConnection() {
     return { ok: false, state: "error", detail: msg };
   }
 }
+async function verifyTelegramConnection(fetchFn = fetch) {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    cachedTelegramHealth = { state: "disconnected", checkedAt: Date.now() };
+    return { ok: false, state: "disconnected", detail: "Telegram Bot API \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D (TELEGRAM_BOT_TOKEN)." };
+  }
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${token}/getMe`, {
+      signal: AbortSignal.timeout(8e3)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json.ok) {
+      const msg = json.description || `Telegram HTTP ${res.status}`;
+      cachedTelegramHealth = { state: "error", checkedAt: Date.now(), error: msg };
+      return { ok: false, state: "error", detail: msg };
+    }
+    const detail = `Telegram Bot API \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D (@${json.result?.username || "bot"}).`;
+    cachedTelegramHealth = { state: "connected", checkedAt: Date.now(), detail };
+    return { ok: true, state: "connected", detail };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "\u0421\u0431\u043E\u0439 \u0441\u0435\u0442\u0438 \u043F\u0440\u0438 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0435 Telegram API.";
+    cachedTelegramHealth = { state: "error", checkedAt: Date.now(), error: msg };
+    return { ok: false, state: "error", detail: msg };
+  }
+}
+async function verifyWhatsAppConnection(fetchFn = fetch) {
+  const wa = getWhatsAppConfig();
+  if (!wa) {
+    cachedWhatsAppHealth = { state: "disconnected", checkedAt: Date.now() };
+    return {
+      ok: false,
+      state: "disconnected",
+      detail: "WhatsApp Cloud API \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D (WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID)."
+    };
+  }
+  try {
+    const res = await fetchFn(
+      `https://graph.facebook.com/v20.0/${wa.phoneId}?fields=id,display_phone_number`,
+      {
+        headers: { Authorization: `Bearer ${wa.token}` },
+        signal: AbortSignal.timeout(8e3)
+      }
+    );
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = json.error?.message || `WhatsApp Graph API HTTP ${res.status}`;
+      cachedWhatsAppHealth = { state: "error", checkedAt: Date.now(), error: msg };
+      return { ok: false, state: "error", detail: msg };
+    }
+    const detail = `WhatsApp Cloud API \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0451\u043D (${json.display_phone_number || json.id || wa.phoneId}).`;
+    cachedWhatsAppHealth = { state: "connected", checkedAt: Date.now(), detail };
+    return { ok: true, state: "connected", detail };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "\u0421\u0431\u043E\u0439 \u0441\u0435\u0442\u0438 \u043F\u0440\u0438 \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0435 WhatsApp API.";
+    cachedWhatsAppHealth = { state: "error", checkedAt: Date.now(), error: msg };
+    return { ok: false, state: "error", detail: msg };
+  }
+}
+async function verifyChannelConnections(channel, fetchFn = fetch) {
+  const results = {};
+  if (!channel || channel === "email") {
+    results.email = await verifySmtpConnection();
+  }
+  if (!channel || channel === "telegram") {
+    results.telegram = await verifyTelegramConnection(fetchFn);
+  }
+  if (!channel || channel === "whatsapp") {
+    results.whatsapp = await verifyWhatsAppConnection(fetchFn);
+  }
+  if (!channel || channel === "crm_webhook") {
+    const crmOk = Boolean(process.env.CRM_WEBHOOK_SECRET?.trim());
+    results.crm_webhook = {
+      ok: crmOk,
+      state: crmOk ? "configured" : "disconnected",
+      detail: crmOk ? "\u0421\u0435\u043A\u0440\u0435\u0442 CRM_WEBHOOK_SECRET \u0437\u0430\u0434\u0430\u043D (\u0432\u0445\u043E\u0434\u044F\u0449\u0438\u0439 HMAC-SHA256 \u0430\u043A\u0442\u0438\u0432\u0435\u043D)." : "CRM_WEBHOOK_SECRET \u043D\u0435 \u0437\u0430\u0434\u0430\u043D."
+    };
+  }
+  return {
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    results,
+    channels: getChannelStatuses()
+  };
+}
 async function sendEmailSmtp(params) {
   const smtp = getSmtpConfig();
   if (!smtp) {
@@ -2939,7 +3326,7 @@ async function sendEmailSmtp(params) {
     };
   }
 }
-async function sendExternalMessage(params) {
+async function sendExternalMessage(params, fetchFn = fetch) {
   if (params.channel === "email") {
     return sendEmailSmtp(params);
   }
@@ -2954,10 +3341,11 @@ async function sendExternalMessage(params) {
       };
     }
     try {
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: params.recipient, text: params.text })
+        body: JSON.stringify({ chat_id: params.recipient, text: params.text }),
+        signal: AbortSignal.timeout(8e3)
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json.ok) {
@@ -2987,9 +3375,8 @@ async function sendExternalMessage(params) {
     }
   }
   if (params.channel === "whatsapp") {
-    const token = process.env.WHATSAPP_API_TOKEN?.trim();
-    const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
-    if (!token || !phoneId) {
+    const wa = getWhatsAppConfig();
+    if (!wa) {
       return {
         delivered: false,
         providerConfigured: false,
@@ -2998,10 +3385,10 @@ async function sendExternalMessage(params) {
       };
     }
     try {
-      const res = await fetch(`https://graph.facebook.com/v20.0/${phoneId}/messages`, {
+      const res = await fetchFn(`https://graph.facebook.com/v20.0/${wa.phoneId}/messages`, {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${wa.token}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
@@ -3009,7 +3396,8 @@ async function sendExternalMessage(params) {
           to: params.recipient,
           type: "text",
           text: { body: params.text }
-        })
+        }),
+        signal: AbortSignal.timeout(8e3)
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -3137,7 +3525,7 @@ var AgentToolRegistry = class {
     }
     const scopedIdemKey = params.idempotencyKey ? `${wsId}:${params.idempotencyKey}` : void 0;
     if (scopedIdemKey) {
-      const cached = params.db.getIdempotencyResult(scopedIdemKey, wsId);
+      const cached = await params.db.getIdempotencyResult(scopedIdemKey, wsId);
       if (cached) {
         return {
           ok: Boolean(cached.ok ?? true),
@@ -3146,9 +3534,9 @@ var AgentToolRegistry = class {
         };
       }
     }
-    const requiredCap = tool.requiredCapability ?? (tool.category === "automation" ? tool.category === "automation" && tool.permissionLevel === "read" ? "read_data" : "manage_automations" : tool.permissionLevel === "sensitive" ? "execute_sensitive" : tool.category === "read" ? "read_data" : "write_records");
+    const requiredCap = tool.requiredCapability ?? (tool.permissionLevel === "read" || tool.permissionLevel === "analyze" ? "read_data" : tool.category === "automation" ? "manage_automations" : tool.permissionLevel === "sensitive" ? "execute_sensitive" : "write_records");
     if (params.actor.role && !hasCapability(params.actor.role, requiredCap)) {
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -3181,10 +3569,10 @@ var AgentToolRegistry = class {
       }
     }
     const isWriteTool = tool.category !== "read";
-    const decision = params.db.checkPolicy(tool.permissionLevel, wsId);
+    const decision = await params.db.checkPolicy(tool.permissionLevel, wsId);
     const pHash = canonicalHash({ tool: tool.name, args: params.args });
     if (decision === "denied" && params.actor.type === "agent") {
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -3207,7 +3595,7 @@ var AgentToolRegistry = class {
       };
     }
     if (isWriteTool && decision === "approval" && !params.actor.bypassApproval && tool.name !== "createApprovalRequest") {
-      const approval = params.db.createApproval({
+      const approval = await params.db.createApproval({
         workspaceId: wsId,
         source: "tool",
         trigger: `tool:${tool.name}`,
@@ -3220,7 +3608,7 @@ var AgentToolRegistry = class {
         targetEntityId: str(params.args.targetEntityId || params.args.dealId || params.args.orderId || params.args.clientId || params.args.taskId) || null,
         payload: { toolName: tool.name, args: params.args }
       });
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -3247,13 +3635,13 @@ var AgentToolRegistry = class {
         approval
       };
       if (scopedIdemKey) {
-        params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: outcome.status, result: outcome.result });
+        await params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: outcome.status, result: outcome.result });
       }
       return outcome;
     }
     try {
       const result = await tool.execute(params.db, params.args, params.actor, wsId);
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -3270,12 +3658,12 @@ var AgentToolRegistry = class {
         errorMessage: null
       });
       if (scopedIdemKey) {
-        params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: "executed", result });
+        await params.db.storeIdempotencyResult(scopedIdemKey, wsId, { ok: true, status: "executed", result });
       }
       return { ok: true, status: "executed", result };
     } catch (err) {
       const message = err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u044F \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442\u0430.";
-      params.db.appendAudit({
+      await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
         actorId: params.actor.id,
@@ -3307,8 +3695,8 @@ var AgentToolRegistry = class {
           status: { type: "string", enum: ["active", "prospect", "paused"] }
         }
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const st = str(args.status);
         const matches = ws.clients.filter((c) => {
@@ -3336,8 +3724,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043F\u043E\u043B\u043D\u0443\u044E \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0443 \u043A\u043B\u0438\u0435\u043D\u0442\u0430 \u043F\u043E ID.",
       parameters: { type: "object", properties: { clientId: { type: "string" } }, required: ["clientId"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`\u041A\u043B\u0438\u0435\u043D\u0442 ${str(args.clientId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
         return { customer: client, entityId: client.id };
@@ -3349,8 +3737,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u0421\u043A\u0432\u043E\u0437\u043D\u0430\u044F \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u043A\u043B\u0438\u0435\u043D\u0442\u0430: \u0441\u0434\u0435\u043B\u043A\u0438, \u0437\u0430\u043A\u0430\u0437\u044B, \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0441\u0442\u0432\u043E, \u043F\u043B\u0430\u0442\u0435\u0436\u0438, \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B, \u043F\u0435\u0440\u0435\u043F\u0438\u0441\u043A\u0438 \u0438 \u0437\u0430\u043C\u0435\u0442\u043A\u0438.",
       parameters: { type: "object", properties: { clientId: { type: "string" } }, required: ["clientId"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const cid = str(args.clientId);
         const client = ws.clients.find((c) => c.id === cid);
         if (!client) throw new Error(`\u041A\u043B\u0438\u0435\u043D\u0442 ${cid} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3381,8 +3769,8 @@ var AgentToolRegistry = class {
           clientId: { type: "string" }
         }
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const stage = str(args.stage);
         const cid = str(args.clientId);
@@ -3401,8 +3789,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0443 \u0441\u0434\u0435\u043B\u043A\u0438 \u0438 \u0441\u0432\u044F\u0437\u0430\u043D\u043D\u043E\u0433\u043E \u043A\u043B\u0438\u0435\u043D\u0442\u0430/\u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0435\u043D\u043D\u043E\u0433\u043E.",
       parameters: { type: "object", properties: { dealId: { type: "string" } }, required: ["dealId"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const deal = ws.deals.find((d) => d.id === str(args.dealId));
         if (!deal) throw new Error(`\u0421\u0434\u0435\u043B\u043A\u0430 ${str(args.dealId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.`);
         return {
@@ -3419,8 +3807,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0437\u0430\u043A\u0430\u0437 \u043F\u043E ID \u0438\u043B\u0438 \u043D\u043E\u043C\u0435\u0440\u0443.",
       parameters: { type: "object", properties: { orderIdOrNumber: { type: "string" } }, required: ["orderIdOrNumber"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const key = str(args.orderIdOrNumber);
         const order = ws.orders.find((o) => o.id === key || o.number.toLowerCase() === key.toLowerCase());
         if (!order) throw new Error(`\u0417\u0430\u043A\u0430\u0437 ${key} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3433,8 +3821,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u043B\u043D\u044B\u0439 \u0441\u0440\u0435\u0437 \u0437\u0430\u043A\u0430\u0437\u0430: \u043A\u043B\u0438\u0435\u043D\u0442, \u0441\u0434\u0435\u043B\u043A\u0430, \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0441\u0442\u0432\u043E, \u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0435\u043D\u043D\u044B\u0435, \u043E\u043F\u043B\u0430\u0442\u044B \u0438 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u044B.",
       parameters: { type: "object", properties: { orderId: { type: "string" } }, required: ["orderId"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const oid = str(args.orderId);
         const order = ws.orders.find((o) => o.id === oid || o.number === oid);
         if (!order) throw new Error(`\u0417\u0430\u043A\u0430\u0437 ${oid} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3460,8 +3848,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u0421\u043F\u0438\u0441\u043E\u043A \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0441\u0442\u0432\u0435\u043D\u043D\u044B\u0445 \u0437\u0430\u0434\u0430\u043D\u0438\u0439, \u0433\u043E\u0442\u043E\u0432\u043D\u043E\u0441\u0442\u044C, \u0441\u0440\u043E\u043A\u0438 \u0438 \u0441\u0442\u0430\u0442\u0443\u0441 \u043E\u0442\u0432\u0435\u0442\u0441\u0442\u0432\u0435\u043D\u043D\u044B\u0445 \u0438\u043D\u0436\u0435\u043D\u0435\u0440\u043E\u0432.",
       parameters: { type: "object", properties: { stage: { type: "string" } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const stage = str(args.stage);
         const jobs = ws.productionJobs.filter((j) => !stage ? true : j.stage === stage);
         return {
@@ -3480,8 +3868,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u0417\u0430\u0433\u0440\u0443\u0437\u043A\u0430 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u043E\u0432: \u0441\u0442\u0430\u0442\u0443\u0441 (\u0432 \u0448\u0442\u0430\u0442\u0435/\u0432 \u043E\u0442\u043F\u0443\u0441\u043A\u0435), \u043E\u0442\u043A\u0440\u044B\u0442\u044B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438, \u0430\u043A\u0442\u0438\u0432\u043D\u044B\u0435 \u0441\u0434\u0435\u043B\u043A\u0438 \u0438 \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0441\u0442\u0432\u0435\u043D\u043D\u044B\u0435 \u0437\u0430\u0434\u0430\u043D\u0438\u044F.",
       parameters: { type: "object", properties: { employeeId: { type: "string" } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const eid = str(args.employeeId);
         const list = ws.employees.filter((e) => !eid ? true : e.id === eid);
         return {
@@ -3511,8 +3899,8 @@ var AgentToolRegistry = class {
           moduleId: { type: "string" }
         }
       },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const st = str(args.status);
         const pr = str(args.priority);
         const mod = str(args.moduleId);
@@ -3531,8 +3919,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u0421\u0432\u043E\u0434\u043A\u0430 \u0444\u0438\u043D\u0430\u043D\u0441\u043E\u0432: \u0432\u044B\u0440\u0443\u0447\u043A\u0430, \u0440\u0430\u0441\u0445\u043E\u0434\u044B, \u0447\u0438\u0441\u0442\u0430\u044F \u043F\u0440\u0438\u0431\u044B\u043B\u044C, \u043F\u043B\u0430\u043D\u043E\u0432\u044B\u0435 \u043F\u043E\u0441\u0442\u0443\u043F\u043B\u0435\u043D\u0438\u044F \u0438 \u0440\u0435\u043D\u0442\u0430\u0431\u0435\u043B\u044C\u043D\u043E\u0441\u0442\u044C.",
       parameters: { type: "object", properties: {} },
-      execute: (db, _args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, _args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const completedIncome = ws.transactions.filter((t) => t.type === "income" && t.status === "completed").reduce((s, t) => s + t.amount, 0);
         const completedExpense = ws.transactions.filter((t) => t.type === "expense" && t.status === "completed").reduce((s, t) => s + t.amount, 0);
         const plannedIncome = ws.transactions.filter((t) => t.type === "income" && t.status === "planned").reduce((s, t) => s + t.amount, 0);
@@ -3556,8 +3944,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041E\u0431\u0449\u0438\u0435 \u043A\u043B\u044E\u0447\u0435\u0432\u044B\u0435 \u043C\u0435\u0442\u0440\u0438\u043A\u0438 \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u0438 \u043F\u043E \u043F\u0440\u043E\u0434\u0430\u0436\u0430\u043C, \u0437\u0430\u043A\u0430\u0437\u0430\u043C, \u043F\u0440\u043E\u0438\u0437\u0432\u043E\u0434\u0441\u0442\u0432\u0443, \u0444\u0438\u043D\u0430\u043D\u0441\u0430\u043C, \u0437\u0430\u0434\u0430\u0447\u0430\u043C \u0438 \u043E\u0447\u0435\u0440\u0435\u0434\u0438 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u0439.",
       parameters: { type: "object", properties: {} },
-      execute: (db, _args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, _args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const completedIncome = ws.transactions.filter((t) => t.type === "income" && t.status === "completed").reduce((s, t) => s + t.amount, 0);
         const completedExpense = ws.transactions.filter((t) => t.type === "expense" && t.status === "completed").reduce((s, t) => s + t.amount, 0);
         return {
@@ -3567,8 +3955,8 @@ var AgentToolRegistry = class {
           activeProductionJobsCount: ws.productionJobs.filter((j) => j.stage !== "done").length,
           openTasksCount: ws.tasks.filter((t) => t.status !== "done").length,
           netProfit: completedIncome - completedExpense,
-          pendingApprovalsCount: db.listApprovals(wsId, "pending").length,
-          queueStats: db.getQueueStats(wsId)
+          pendingApprovalsCount: (await db.listApprovals(wsId, "pending")).length,
+          queueStats: await db.getQueueStats(wsId)
         };
       }
     });
@@ -3578,8 +3966,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u0438\u0441\u043A \u0432\u043D\u0443\u0442\u0440\u0435\u043D\u043D\u0438\u0445 \u0434\u043E\u043A\u0443\u043C\u0435\u043D\u0442\u043E\u0432, \u0434\u043E\u0433\u043E\u0432\u043E\u0440\u043E\u0432, \u0441\u0447\u0435\u0442\u043E\u0432 \u0438 \u0441\u043F\u0435\u0446\u0438\u0444\u0438\u043A\u0430\u0446\u0438\u0439.",
       parameters: { type: "object", properties: { query: { type: "string" }, category: { type: "string" } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const q = str(args.query).toLowerCase();
         const cat = str(args.category);
         const docs = ws.documents.filter((d) => {
@@ -3596,8 +3984,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u0438\u0441\u043A \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D\u043D\u044B\u0445 \u0437\u043D\u0430\u043D\u0438\u0439 \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u0438 \u0438 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u043E\u043D\u043D\u043E\u0439 \u043F\u0430\u043C\u044F\u0442\u0438 Company AI.",
       parameters: { type: "object", properties: { query: { type: "string" }, kind: { type: "string", enum: ["knowledge", "operational", "conversation"] } } },
-      execute: (db, args, _actor, wsId) => {
-        const records = db.listMemory({
+      execute: async (db, args, _actor, wsId) => {
+        const records = await db.listMemory({
           workspaceId: wsId,
           query: str(args.query) || void 0,
           kind: str(args.kind) || void 0,
@@ -3626,8 +4014,8 @@ var AgentToolRegistry = class {
         },
         required: ["title"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const now = (/* @__PURE__ */ new Date()).toISOString();
         const taskId = genId("tsk");
@@ -3647,7 +4035,7 @@ var AgentToolRegistry = class {
           updatedAt: now
         };
         ws.tasks = [newTask, ...ws.tasks];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, task: newTask, summary: `\u0421\u043E\u0437\u0434\u0430\u043D\u0430 \u0437\u0430\u0434\u0430\u0447\u0430 \xAB${newTask.title}\xBB.` };
       }
     });
@@ -3667,8 +4055,8 @@ var AgentToolRegistry = class {
         },
         required: ["taskId"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const tid = str(args.taskId);
         const task = ws.tasks.find((t) => t.id === tid);
@@ -3681,7 +4069,7 @@ var AgentToolRegistry = class {
         }
         if (str(args.description)) task.description = str(args.description, 1500);
         task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: tid, task, summary: `\u0417\u0430\u0434\u0430\u0447\u0430 \xAB${task.title}\xBB \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0430.` };
       }
     });
@@ -3695,8 +4083,8 @@ var AgentToolRegistry = class {
         properties: { taskId: { type: "string" }, assigneeId: { type: "string" }, reasoning: { type: "string" } },
         required: ["taskId", "assigneeId"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const task = ws.tasks.find((t) => t.id === str(args.taskId));
         if (!task) throw new Error(`\u0417\u0430\u0434\u0430\u0447\u0430 ${str(args.taskId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.`);
@@ -3704,7 +4092,7 @@ var AgentToolRegistry = class {
         if (!emp) throw new Error(`\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A ${str(args.assigneeId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
         task.assigneeId = emp.id;
         task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: task.id, summary: `\u0417\u0430\u0434\u0430\u0447\u0430 \xAB${task.title}\xBB \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u0430 \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u0443 ${emp.name}.` };
       }
     });
@@ -3718,8 +4106,8 @@ var AgentToolRegistry = class {
         properties: { clientId: { type: "string" }, summary: { type: "string" }, type: { type: "string", enum: ["call", "meeting", "email", "note"] } },
         required: ["clientId", "summary"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`\u041A\u043B\u0438\u0435\u043D\u0442 ${str(args.clientId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3734,7 +4122,7 @@ var AgentToolRegistry = class {
           ...client.interactions
         ];
         client.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: client.id, summary: `\u0412 \u043A\u0430\u0440\u0442\u043E\u0447\u043A\u0443 \xAB${client.name}\xBB \u0434\u043E\u0431\u0430\u0432\u043B\u0435\u043D\u0430 \u0437\u0430\u043C\u0435\u0442\u043A\u0430.` };
       }
     });
@@ -3748,8 +4136,8 @@ var AgentToolRegistry = class {
         properties: { clientId: { type: "string" }, title: { type: "string" }, dueDate: { type: "string" }, reasoning: { type: "string" } },
         required: ["clientId", "title"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const client = ws.clients.find((c) => c.id === str(args.clientId));
         if (!client) throw new Error(`\u041A\u043B\u0438\u0435\u043D\u0442 ${str(args.clientId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3769,7 +4157,7 @@ var AgentToolRegistry = class {
           updatedAt: now
         };
         ws.tasks = [task, ...ws.tasks];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, task, summary: `\u0421\u043E\u0437\u0434\u0430\u043D follow-up \xAB${task.title}\xBB \u0434\u043B\u044F ${client.name}.` };
       }
     });
@@ -3783,8 +4171,8 @@ var AgentToolRegistry = class {
         properties: { dealId: { type: "string" }, stage: { type: "string", enum: VALID_DEAL_STAGES }, reasoning: { type: "string" } },
         required: ["dealId", "stage"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const deal = ws.deals.find((d) => d.id === str(args.dealId));
         if (!deal) throw new Error(`\u0421\u0434\u0435\u043B\u043A\u0430 ${str(args.dealId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.`);
@@ -3793,7 +4181,7 @@ var AgentToolRegistry = class {
         const prevStage = deal.stage;
         deal.stage = stage;
         deal.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: deal.id, summary: `\u042D\u0442\u0430\u043F \u0441\u0434\u0435\u043B\u043A\u0438 \xAB${deal.title}\xBB \u0438\u0437\u043C\u0435\u043D\u0451\u043D: ${prevStage} \u2192 ${stage}.` };
       }
     });
@@ -3807,8 +4195,8 @@ var AgentToolRegistry = class {
         properties: { orderId: { type: "string" }, status: { type: "string", enum: VALID_ORDER_STATUSES }, reasoning: { type: "string" } },
         required: ["orderId", "status"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const order = ws.orders.find((o) => o.id === str(args.orderId));
         if (!order) throw new Error(`\u0417\u0430\u043A\u0430\u0437 ${str(args.orderId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3817,7 +4205,7 @@ var AgentToolRegistry = class {
         const prev = order.status;
         order.status = status;
         order.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: order.id, summary: `\u0421\u0442\u0430\u0442\u0443\u0441 \u0437\u0430\u043A\u0430\u0437\u0430 ${order.number} \u0438\u0437\u043C\u0435\u043D\u0451\u043D: ${prev} \u2192 ${status}.` };
       }
     });
@@ -3837,12 +4225,12 @@ var AgentToolRegistry = class {
         },
         required: ["title", "moduleId", "reasoning"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const now = (/* @__PURE__ */ new Date()).toISOString();
         const taskId = genId("tsk");
-        const mem = db.createMemory({
+        const mem = await db.createMemory({
           workspaceId: wsId,
           kind: "operational",
           category: "\u0412\u044B\u044F\u0432\u043B\u0435\u043D\u043D\u044B\u0439 \u0440\u0438\u0441\u043A",
@@ -3869,7 +4257,7 @@ var AgentToolRegistry = class {
           },
           ...ws.tasks
         ];
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: taskId, memoryId: mem.id, summary: `\u0420\u0438\u0441\u043A \xAB${str(args.title)}\xBB \u0437\u0430\u0444\u0438\u043A\u0441\u0438\u0440\u043E\u0432\u0430\u043D \u0438 \u043F\u0435\u0440\u0435\u0434\u0430\u043D \u0432 \u0440\u0430\u0431\u043E\u0442\u0443.` };
       }
     });
@@ -3890,8 +4278,8 @@ var AgentToolRegistry = class {
         },
         required: ["title", "description", "reasoning", "moduleId"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const apr = db.createApproval({
+      execute: async (db, args, _actor, wsId) => {
+        const apr = await db.createApproval({
           workspaceId: wsId,
           source: "chat",
           trigger: "Company AI",
@@ -3913,8 +4301,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u043F\u0435\u0440\u0435\u043F\u0438\u0441\u043A\u0443 \u0441 \u043A\u043B\u0438\u0435\u043D\u0442\u043E\u043C \u043F\u043E ID \u0434\u0438\u0430\u043B\u043E\u0433\u0430.",
       parameters: { type: "object", properties: { conversationId: { type: "string" } }, required: ["conversationId"] },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`\u0414\u0438\u0430\u043B\u043E\u0433 ${str(args.conversationId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
         return { entityId: conv.id, conversation: conv };
@@ -3926,8 +4314,8 @@ var AgentToolRegistry = class {
       permissionLevel: "read",
       description: "\u041F\u043E\u0438\u0441\u043A \u0434\u0438\u0430\u043B\u043E\u0433\u043E\u0432 \u0441 \u043A\u043B\u0438\u0435\u043D\u0442\u0430\u043C\u0438 \u043F\u043E \u0441\u0442\u0430\u0442\u0443\u0441\u0443 \u0438\u043B\u0438 \u0442\u0435\u043A\u0441\u0442\u0443.",
       parameters: { type: "object", properties: { status: { type: "string" }, query: { type: "string" } } },
-      execute: (db, args, _actor, wsId) => {
-        const ws = db.getWorkspace(wsId).state;
+      execute: async (db, args, _actor, wsId) => {
+        const ws = (await db.getWorkspace(wsId)).state;
         const st = str(args.status);
         const q = str(args.query).toLowerCase();
         const items = ws.ai.conversations.filter((c) => {
@@ -3962,8 +4350,8 @@ var AgentToolRegistry = class {
         },
         required: ["conversationId", "draftText"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`\u0414\u0438\u0430\u043B\u043E\u0433 ${str(args.conversationId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
@@ -3980,7 +4368,7 @@ var AgentToolRegistry = class {
         });
         conv.status = "waiting_approval";
         conv.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: conv.id, summary: `\u0427\u0435\u0440\u043D\u043E\u0432\u0438\u043A \u043E\u0442\u0432\u0435\u0442\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D \u0432 \u0434\u0438\u0430\u043B\u043E\u0433\u0435 ${conv.id} (\u0432\u043D\u0435\u0448\u043D\u044F\u044F \u043E\u0442\u043F\u0440\u0430\u0432\u043A\u0430 \u043D\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u043B\u0430\u0441\u044C).` };
       }
     });
@@ -4001,20 +4389,22 @@ var AgentToolRegistry = class {
         required: ["conversationId", "text"]
       },
       execute: async (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const conv = ws.ai.conversations.find((c) => c.id === str(args.conversationId));
         if (!conv) throw new Error(`\u0414\u0438\u0430\u043B\u043E\u0433 ${str(args.conversationId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D.`);
         const channelId = conv.channel === "portal" ? "crm_webhook" : conv.channel;
         const client = ws.clients.find((c) => c.id === conv.clientId);
-        const recipient = str(args.recipient) || (channelId === "email" ? client?.email || "" : conv.clientId);
+        const bindings = await db.listChannelBindings(wsId);
+        const boundExternalId = bindings.find((b) => b.channel === channelId && b.clientId === conv.clientId)?.externalId;
+        const recipient = str(args.recipient) || (channelId === "email" ? client?.email || "" : channelId === "telegram" || channelId === "whatsapp" ? boundExternalId || (channelId === "whatsapp" ? client?.phone?.replace(/[^\d]/g, "") || "" : "") : conv.clientId);
         const delivery = await sendExternalMessage({
           channel: channelId,
           recipient,
           subject: str(args.subject) || conv.subject,
           text: str(args.text, 3e3)
         });
-        db.recordMessageDelivery({
+        await db.recordMessageDelivery({
           workspaceId: wsId,
           channel: channelId,
           conversationId: conv.id,
@@ -4035,7 +4425,7 @@ var AgentToolRegistry = class {
         });
         conv.status = delivery.deliveryStatus === "failed" ? "waiting_approval" : "resolved";
         conv.updatedAt = now;
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         if (delivery.deliveryStatus === "failed") {
           throw new Error(delivery.error || delivery.note);
         }
@@ -4066,14 +4456,31 @@ var AgentToolRegistry = class {
         },
         required: ["name", "trigger", "actionSummary"]
       },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const VALID_TRIGGERS = /* @__PURE__ */ new Set([
+          "new_message",
+          "new_lead",
+          "deal_status_change",
+          "deal_inactivity",
+          "new_order",
+          "payment_received",
+          "payment_overdue",
+          "production_delay",
+          "task_overdue",
+          "customer_complaint",
+          "kpi_deviation"
+        ]);
+        const trigger = str(args.trigger);
+        if (!VALID_TRIGGERS.has(trigger)) {
+          throw new Error(`\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0442\u0440\u0438\u0433\u0433\u0435\u0440 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438: ${trigger}.`);
+        }
+        const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const rule = {
           id: genId("wf"),
           name: str(args.name, 140),
           description: str(args.description, 500) || str(args.actionSummary, 500),
-          trigger: str(args.trigger),
+          trigger,
           enabled: true,
           permissionLevel: str(args.permissionLevel) || "write",
           actionType: "create_task",
@@ -4082,7 +4489,7 @@ var AgentToolRegistry = class {
           executionCount: 0
         };
         ws.ai.workflowRules.push(rule);
-        db.saveWorkspace(ws, snap.version, wsId);
+        await db.saveWorkspace(ws, snap.version, wsId);
         return { entityId: rule.id, rule, summary: `\u0421\u043E\u0437\u0434\u0430\u043D\u043E \u043F\u0440\u0430\u0432\u0438\u043B\u043E \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438 \xAB${rule.name}\xBB.` };
       }
     });
@@ -4093,12 +4500,12 @@ var AgentToolRegistry = class {
       requiredCapability: "manage_automations",
       description: "\u0412\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u043F\u0440\u0430\u0432\u0438\u043B\u043E \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438.",
       parameters: { type: "object", properties: { ruleId: { type: "string" } }, required: ["ruleId"] },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const rule = snap.state.ai.workflowRules.find((r) => r.id === str(args.ruleId));
         if (!rule) throw new Error(`\u041F\u0440\u0430\u0432\u0438\u043B\u043E ${str(args.ruleId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E.`);
         rule.enabled = true;
-        db.saveWorkspace(snap.state, snap.version, wsId);
+        await db.saveWorkspace(snap.state, snap.version, wsId);
         return { entityId: rule.id, summary: `\u041F\u0440\u0430\u0432\u0438\u043B\u043E \xAB${rule.name}\xBB \u0432\u043A\u043B\u044E\u0447\u0435\u043D\u043E.` };
       }
     });
@@ -4109,12 +4516,12 @@ var AgentToolRegistry = class {
       requiredCapability: "manage_automations",
       description: "\u041E\u0442\u043A\u043B\u044E\u0447\u0438\u0442\u044C (\u043F\u043E\u0441\u0442\u0430\u0432\u0438\u0442\u044C \u043D\u0430 \u043F\u0430\u0443\u0437\u0443) \u043F\u0440\u0430\u0432\u0438\u043B\u043E \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438.",
       parameters: { type: "object", properties: { ruleId: { type: "string" } }, required: ["ruleId"] },
-      execute: (db, args, _actor, wsId) => {
-        const snap = db.getWorkspace(wsId);
+      execute: async (db, args, _actor, wsId) => {
+        const snap = await db.getWorkspace(wsId);
         const rule = snap.state.ai.workflowRules.find((r) => r.id === str(args.ruleId));
         if (!rule) throw new Error(`\u041F\u0440\u0430\u0432\u0438\u043B\u043E ${str(args.ruleId)} \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E.`);
         rule.enabled = false;
-        db.saveWorkspace(snap.state, snap.version, wsId);
+        await db.saveWorkspace(snap.state, snap.version, wsId);
         return { entityId: rule.id, summary: `\u041F\u0440\u0430\u0432\u0438\u043B\u043E \xAB${rule.name}\xBB \u043F\u043E\u0441\u0442\u0430\u0432\u043B\u0435\u043D\u043E \u043D\u0430 \u043F\u0430\u0443\u0437\u0443.` };
       }
     });
@@ -4125,9 +4532,9 @@ var AgentToolRegistry = class {
       requiredCapability: "read_data",
       description: "\u041F\u043E\u043B\u0443\u0447\u0438\u0442\u044C \u0436\u0443\u0440\u043D\u0430\u043B \u0437\u0430\u043F\u0443\u0441\u043A\u043E\u0432 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0439 \u0438 \u0448\u0430\u0433\u043E\u0432 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u044F.",
       parameters: { type: "object", properties: { limit: { type: "number" } } },
-      execute: (db, args, _actor, wsId) => {
+      execute: async (db, args, _actor, wsId) => {
         const limit = typeof args.limit === "number" ? args.limit : 25;
-        return { runs: db.listWorkflowRuns(wsId, limit) };
+        return { runs: await db.listWorkflowRuns(wsId, limit) };
       }
     });
   }
@@ -4135,33 +4542,1277 @@ var AgentToolRegistry = class {
 var agentToolRegistry = new AgentToolRegistry();
 
 // server/database/postgresConfig.ts
-function inspectStorageEnvironment() {
-  const requiredPgKeys = ["SQL_HOST", "SQL_USER", "SQL_PASSWORD", "SQL_DB_NAME"];
-  const configuredEnvKeys = requiredPgKeys.filter((k) => Boolean(process.env[k]?.trim()));
-  const missingProductionKeys = requiredPgKeys.filter((k) => !process.env[k]?.trim());
-  const isCloudRun = Boolean(process.env.K_SERVICE);
-  const pgConfigured = missingProductionKeys.length === 0;
-  if (pgConfigured) {
+function parseSslSetting(env) {
+  const raw = env.SQL_SSL?.trim().toLowerCase();
+  if (raw === "true" || raw === "1" || raw === "require" || raw === "verify-full") {
+    return {
+      rejectUnauthorized: env.SQL_SSL_REJECT_UNAUTHORIZED?.trim().toLowerCase() !== "false"
+    };
+  }
+  return false;
+}
+function inspectStorageEnvironment(env = process.env) {
+  const requiredSqlKeys = ["SQL_HOST", "SQL_USER", "SQL_PASSWORD", "SQL_DB_NAME"];
+  const requiredPgKeys = ["PGHOST", "PGUSER", "PGPASSWORD", "PGDATABASE"];
+  const configuredSql = requiredSqlKeys.filter((k) => Boolean(env[k]?.trim()));
+  const configuredPg = requiredPgKeys.filter((k) => Boolean(env[k]?.trim()));
+  const hasDatabaseUrl = Boolean(env.DATABASE_URL?.trim());
+  const sqlReady = configuredSql.length === requiredSqlKeys.length;
+  const pgReady = configuredPg.length === requiredPgKeys.length;
+  const isProd = env.NODE_ENV === "production";
+  const isCloudRun = Boolean(env.K_SERVICE);
+  const configuredSource = sqlReady ? "sql_vars" : hasDatabaseUrl ? "database_url" : pgReady ? "pg_vars" : "none";
+  const isProductionPersistenceConfigured = configuredSource !== "none";
+  const missingProductionKeys = sqlReady ? [] : requiredSqlKeys.filter((k) => !env[k]?.trim());
+  if (isProductionPersistenceConfigured) {
+    const labelMap = {
+      sql_vars: "Cloud SQL PostgreSQL (SQL_HOST / SQL_USER / SQL_DB_NAME)",
+      database_url: "PostgreSQL (DATABASE_URL)",
+      pg_vars: "PostgreSQL (PGHOST / PGUSER / PGDATABASE)",
+      none: ""
+    };
     return {
       mode: "production_postgres",
       isProductionPersistenceConfigured: true,
-      providerLabel: "Cloud SQL PostgreSQL (\u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D)",
+      configuredSource,
+      providerLabel: labelMap[configuredSource],
       warning: null,
-      configuredEnvKeys,
+      productionStartupError: null,
+      configuredEnvKeys: configuredSource === "database_url" ? ["DATABASE_URL"] : configuredSource === "pg_vars" ? [...configuredPg] : [...configuredSql],
       missingProductionKeys: [],
       isCloudRun
     };
   }
+  const productionStartupError = isProd ? "CRITICAL STARTUP BLOCKER: NODE_ENV=production \u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u044B\u0439 PostgreSQL (SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME, DATABASE_URL \u0438\u043B\u0438 PGHOST/PGUSER/PGPASSWORD/PGDATABASE). \u0410\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438\u0439 fallback \u043D\u0430 SQLite \u0432 production \u043E\u0442\u043A\u043B\u044E\u0447\u0451\u043D." : null;
   return {
     mode: "development_sqlite",
     isProductionPersistenceConfigured: false,
-    providerLabel: "\u0420\u0435\u0436\u0438\u043C \u0440\u0430\u0437\u0440\u0430\u0431\u043E\u0442\u043A\u0438/\u0434\u0435\u043C\u043E (SQLite)",
-    warning: isCloudRun ? "\u041E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u043E \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u0435 Cloud Run, \u043D\u043E PostgreSQL (SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME) \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 SQLite \u043D\u0435 \u0433\u0430\u0440\u0430\u043D\u0442\u0438\u0440\u0443\u0435\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u043D\u043E\u0441\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0445 \u043C\u0435\u0436\u0434\u0443 \u0440\u0435\u0434\u0435\u043F\u043B\u043E\u044F\u043C\u0438 \u0438 \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u0438\u043C\u0438 \u0438\u043D\u0441\u0442\u0430\u043D\u0441\u0430\u043C\u0438." : "\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442\u0441\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 SQLite (WAL). \u0414\u043B\u044F \u043F\u0440\u043E\u0434\u0430\u043A\u0448\u043D-\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435 Cloud SQL PostgreSQL.",
-    configuredEnvKeys,
+    configuredSource: "none",
+    providerLabel: "\u0420\u0435\u0436\u0438\u043C \u0440\u0430\u0437\u0440\u0430\u0431\u043E\u0442\u043A\u0438/\u0434\u0435\u043C\u043E (SQLite WAL)",
+    warning: isCloudRun ? "\u041E\u0431\u043D\u0430\u0440\u0443\u0436\u0435\u043D\u043E \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u0435 Cloud Run, \u043D\u043E PostgreSQL \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D. \u041B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 SQLite \u043D\u0435 \u0433\u0430\u0440\u0430\u043D\u0442\u0438\u0440\u0443\u0435\u0442 \u0441\u043E\u0445\u0440\u0430\u043D\u043D\u043E\u0441\u0442\u044C \u0434\u0430\u043D\u043D\u044B\u0445 \u043C\u0435\u0436\u0434\u0443 \u0440\u0435\u0434\u0435\u043F\u043B\u043E\u044F\u043C\u0438 \u0438 \u043D\u0435\u0441\u043A\u043E\u043B\u044C\u043A\u0438\u043C\u0438 \u0438\u043D\u0441\u0442\u0430\u043D\u0441\u0430\u043C\u0438." : "\u0418\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442\u0441\u044F \u043B\u043E\u043A\u0430\u043B\u044C\u043D\u044B\u0439 SQLite (WAL). \u0414\u043B\u044F \u043F\u0440\u043E\u0434\u0430\u043A\u0448\u043D-\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u0435 Cloud SQL PostgreSQL.",
+    configuredEnvKeys: [...configuredSql, ...configuredPg],
     missingProductionKeys,
+    productionStartupError,
     isCloudRun
   };
 }
+function assertProductionStorageConfigured(env = process.env) {
+  const info = inspectStorageEnvironment(env);
+  if (info.productionStartupError) {
+    throw new Error(info.productionStartupError);
+  }
+}
+function buildCloudSqlPoolConfig(env = process.env) {
+  const info = inspectStorageEnvironment(env);
+  if (!info.isProductionPersistenceConfigured) return null;
+  const base = {
+    ssl: parseSslSetting(env),
+    max: Number(env.SQL_POOL_MAX || 10),
+    idleTimeoutMillis: Number(env.SQL_IDLE_TIMEOUT_MS || 3e4),
+    connectionTimeoutMillis: Number(env.SQL_CONN_TIMEOUT_MS || 1e4)
+  };
+  if (info.configuredSource === "database_url") {
+    return {
+      connectionString: env.DATABASE_URL.trim(),
+      ...base
+    };
+  }
+  if (info.configuredSource === "pg_vars") {
+    return {
+      host: env.PGHOST.trim(),
+      port: env.PGPORT ? Number(env.PGPORT) : 5432,
+      user: env.PGUSER.trim(),
+      password: env.PGPASSWORD.trim(),
+      database: env.PGDATABASE.trim(),
+      ...base
+    };
+  }
+  return {
+    host: env.SQL_HOST.trim(),
+    port: env.SQL_PORT ? Number(env.SQL_PORT) : 5432,
+    user: env.SQL_USER.trim(),
+    password: env.SQL_PASSWORD.trim(),
+    database: env.SQL_DB_NAME.trim(),
+    ...base
+  };
+}
+
+// server/database/postgresStorage.ts
+import crypto4 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { Pool } from "pg";
+function parseJsonCol(val) {
+  if (typeof val === "string") return JSON.parse(val);
+  return val;
+}
+function mapPgApprovalRow(r) {
+  return {
+    id: String(r.id),
+    workspaceId: String(r.workspace_id),
+    source: String(r.source),
+    trigger: String(r.trigger_text),
+    actionType: String(r.action_type),
+    permissionLevel: String(r.permission_level),
+    title: String(r.title),
+    description: String(r.description),
+    reasoning: String(r.reasoning),
+    moduleId: String(r.module_id),
+    targetEntityId: r.target_entity_id ? String(r.target_entity_id) : null,
+    payload: parseJsonCol(r.payload_json),
+    payloadHash: String(r.payload_hash),
+    status: String(r.status),
+    resultMessage: r.result_message ? String(r.result_message) : null,
+    executedOnce: Boolean(r.executed_once),
+    createdAt: new Date(String(r.created_at)).toISOString(),
+    updatedAt: new Date(String(r.updated_at)).toISOString(),
+    expiresAt: new Date(String(r.expires_at)).toISOString(),
+    decidedBy: r.decided_by ? String(r.decided_by) : null
+  };
+}
+var PostgresCompanyStorage = class {
+  constructor(options) {
+    this.providerName = "postgres";
+    if (options.pool) {
+      this.pool = options.pool;
+      this.displayTarget = "postgresql://pool";
+    } else if (options.config) {
+      this.pool = new Pool(options.config);
+      const host = options.config.host ?? "connection-string";
+      const db = options.config.database ?? "cloudsql";
+      this.displayTarget = `postgresql://${host}/${db}`;
+    } else {
+      throw new Error("PostgresCompanyStorage requires either pool or config.");
+    }
+    this.schemaPath = options.schemaPath ?? path2.resolve(process.cwd(), "server", "database", "postgresSchema.sql");
+  }
+  async init() {
+    await this.pool.query("SELECT 1 AS ok");
+    if (fs2.existsSync(this.schemaPath)) {
+      const sql = fs2.readFileSync(this.schemaPath, "utf8");
+      await this.pool.query(sql);
+    }
+    await this.ensureWorkspace(DEFAULT_WORKSPACE_ID, "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F", true);
+  }
+  async close() {
+    await this.pool.end();
+  }
+  async withTx(fn) {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+  async checkHealth() {
+    try {
+      await this.pool.query("SELECT 1 AS ok");
+      const ws = await this.pool.query(
+        "SELECT version FROM workspaces WHERE id = $1",
+        [DEFAULT_WORKSPACE_ID]
+      );
+      const bkp = await this.pool.query(
+        "SELECT COUNT(*)::text AS cnt FROM backups WHERE workspace_id = $1",
+        [DEFAULT_WORKSPACE_ID]
+      );
+      return {
+        ok: true,
+        provider: "Cloud SQL PostgreSQL (pg)",
+        path: this.displayTarget,
+        version: Number(ws.rows[0]?.version ?? 0),
+        backupsCount: Number(bkp.rows[0]?.cnt ?? 0)
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: "Cloud SQL PostgreSQL (pg)",
+        path: this.displayTarget,
+        version: 0,
+        backupsCount: 0,
+        error: err instanceof Error ? err.message : "PostgreSQL connection failed"
+      };
+    }
+  }
+  async workspaceExists(workspaceId) {
+    const res = await this.pool.query("SELECT 1 FROM workspaces WHERE id = $1", [workspaceId]);
+    return res.rows.length > 0;
+  }
+  async listActiveWorkspaceIds() {
+    const res = await this.pool.query("SELECT id FROM workspaces ORDER BY id ASC");
+    return res.rows.map((r) => String(r.id));
+  }
+  async ensureWorkspace(workspaceId, name = "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F", useEmptySeed = false) {
+    const existing = await this.pool.query("SELECT id FROM workspaces WHERE id = $1", [workspaceId]);
+    if (existing.rows.length > 0) return;
+    const state = useEmptySeed ? { ...createSeedWorkspace(), deals: [], clients: [], orders: [], tasks: [], productionJobs: [] } : createSeedWorkspace();
+    state.company.name = name;
+    await this.pool.query(
+      "INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES ($1, $2, 1, $3::jsonb, $4) ON CONFLICT (id) DO NOTHING",
+      [workspaceId, name.slice(0, 120), JSON.stringify(state), (/* @__PURE__ */ new Date()).toISOString()]
+    );
+  }
+  async getWorkspace(workspaceId = DEFAULT_WORKSPACE_ID) {
+    const res = await this.pool.query("SELECT id, version, state_json, updated_at FROM workspaces WHERE id = $1", [workspaceId]);
+    if (res.rows.length === 0) {
+      throw new Error(`\u0420\u0430\u0431\u043E\u0447\u0430\u044F \u043E\u0431\u043B\u0430\u0441\u0442\u044C "${workspaceId}" \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.`);
+    }
+    const row = res.rows[0];
+    const parsed = parseJsonCol(row.state_json);
+    const serverApprovals = await this.listApprovals(workspaceId);
+    parsed.version = Number(row.version);
+    parsed.ai = {
+      ...parsed.ai,
+      approvals: serverApprovals.map(toFrontendApproval)
+    };
+    return {
+      workspaceId: String(row.id),
+      version: Number(row.version),
+      state: parsed,
+      updatedAt: new Date(String(row.updated_at)).toISOString()
+    };
+  }
+  async saveWorkspace(state, expectedVersion, workspaceId = DEFAULT_WORKSPACE_ID) {
+    if (!validateWorkspaceState(state)) {
+      throw new Error("\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u0430\u044F \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u0430 WorkspaceState.");
+    }
+    return this.withTx(async (client) => {
+      const curRes = await client.query(
+        "SELECT version, state_json FROM workspaces WHERE id = $1 FOR UPDATE",
+        [workspaceId]
+      );
+      if (curRes.rows.length === 0) {
+        throw new Error(`\u0420\u0430\u0431\u043E\u0447\u0430\u044F \u043E\u0431\u043B\u0430\u0441\u0442\u044C "${workspaceId}" \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.`);
+      }
+      const currentVersion = Number(curRes.rows[0].version);
+      if (typeof expectedVersion === "number" && expectedVersion !== currentVersion) {
+        throw new ConflictError(
+          `\u041A\u043E\u043D\u0444\u043B\u0438\u043A\u0442 \u0432\u0435\u0440\u0441\u0438\u0439 (\u043E\u0436\u0438\u0434\u0430\u043B\u0430\u0441\u044C v${expectedVersion}, \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435 v${currentVersion}).`,
+          currentVersion
+        );
+      }
+      const nextVersion = currentVersion + 1;
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const aprRows = await client.query(
+        "SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200",
+        [workspaceId]
+      );
+      const authApprovals = aprRows.rows.map(mapPgApprovalRow).map(toFrontendApproval);
+      const companyName = (state.company?.name || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F").slice(0, 120);
+      const stateToSave = {
+        ...state,
+        version: nextVersion,
+        lastUpdatedAt: now,
+        ai: {
+          ...state.ai,
+          approvals: authApprovals
+        }
+      };
+      await client.query(
+        "UPDATE workspaces SET name = $1, version = $2, state_json = $3::jsonb, updated_at = $4 WHERE id = $5",
+        [companyName, nextVersion, JSON.stringify(stateToSave), now, workspaceId]
+      );
+      return { workspaceId, version: nextVersion, state: stateToSave, updatedAt: now };
+    });
+  }
+  async createBackup(reason, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const snap = await this.getWorkspace(workspaceId);
+    const id = genId("bkp");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.pool.query(
+      "INSERT INTO backups (id, workspace_id, version, reason, state_json, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
+      [id, workspaceId, snap.version, reason.slice(0, 200), JSON.stringify(snap.state), now]
+    );
+    return { id, workspaceId, version: snap.version, reason, createdAt: now };
+  }
+  async listBackups(workspaceId = DEFAULT_WORKSPACE_ID, limit = 20) {
+    const res = await this.pool.query(
+      "SELECT id, workspace_id, version, reason, created_at FROM backups WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [workspaceId, limit]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      version: Number(r.version),
+      reason: String(r.reason),
+      createdAt: new Date(String(r.created_at)).toISOString()
+    }));
+  }
+  async importWorkspaceWithBackup(incomingState, actorId, workspaceId = DEFAULT_WORKSPACE_ID) {
+    if (!validateWorkspaceState(incomingState)) {
+      throw new Error("\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E: \u0438\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u0443\u0435\u043C\u044B\u0439 \u0444\u0430\u0439\u043B \u043D\u0435 \u043F\u0440\u043E\u0448\u0451\u043B \u0432\u0430\u043B\u0438\u0434\u0430\u0446\u0438\u044E \u0441\u0445\u0435\u043C\u044B WorkspaceState.");
+    }
+    const backup = await this.createBackup(`\u041F\u0435\u0440\u0435\u0434 \u0438\u043C\u043F\u043E\u0440\u0442\u043E\u043C JSON (${actorId})`, workspaceId);
+    const current = await this.getWorkspace(workspaceId);
+    const saved = await this.saveWorkspace(incomingState, current.version, workspaceId);
+    await this.appendAudit({
+      workspaceId,
+      actorType: "user",
+      actorId,
+      initiatingEvent: "workspace_import",
+      targetModule: "company",
+      targetEntityId: null,
+      operation: "import_workspace",
+      permissionLevel: "sensitive",
+      permissionDecision: "approved",
+      approvalId: null,
+      payloadHash: canonicalHash(incomingState.company),
+      status: "ok",
+      resultSummary: `\u0418\u043C\u043F\u043E\u0440\u0442\u0438\u0440\u043E\u0432\u0430\u043D \u0441\u043D\u0438\u043C\u043E\u043A \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438. \u0421\u043E\u0437\u0434\u0430\u043D\u0430 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F ${backup.id} (v${backup.version}).`,
+      errorMessage: null
+    });
+    return saved;
+  }
+  async resetWorkspaceWithBackup(actorId, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const backup = await this.createBackup(`\u041F\u0435\u0440\u0435\u0434 \u0441\u0431\u0440\u043E\u0441\u043E\u043C \u0434\u0430\u043D\u043D\u044B\u0445 (${actorId})`, workspaceId);
+    const current = await this.getWorkspace(workspaceId);
+    const seed = createSeedWorkspace();
+    const saved = await this.saveWorkspace(seed, current.version, workspaceId);
+    await this.appendAudit({
+      workspaceId,
+      actorType: "user",
+      actorId,
+      initiatingEvent: "workspace_reset",
+      targetModule: "company",
+      targetEntityId: null,
+      operation: "reset_workspace",
+      permissionLevel: "sensitive",
+      permissionDecision: "approved",
+      approvalId: null,
+      payloadHash: null,
+      status: "ok",
+      resultSummary: `\u0420\u0430\u0431\u043E\u0447\u0430\u044F \u043E\u0431\u043B\u0430\u0441\u0442\u044C \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u0430 \u0434\u043E \u0434\u0435\u043C\u043E\u043D\u0441\u0442\u0440\u0430\u0446\u0438\u043E\u043D\u043D\u043E\u0439 \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u044B. \u0421\u043E\u0437\u0434\u0430\u043D\u0430 \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F ${backup.id}.`,
+      errorMessage: null
+    });
+    return saved;
+  }
+  async listMemory(params) {
+    const wsId = params.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const clauses = ["workspace_id = $1"];
+    const args = [wsId];
+    if (params.kind) {
+      args.push(params.kind);
+      clauses.push(`kind = $${args.length}`);
+    }
+    if (params.moduleId) {
+      args.push(params.moduleId);
+      clauses.push(`module_id = $${args.length}`);
+    }
+    if (params.query?.trim()) {
+      const q = `%${params.query.trim().toLowerCase()}%`;
+      args.push(q);
+      const idx = args.length;
+      clauses.push(`(LOWER(title) LIKE $${idx} OR LOWER(content) LIKE $${idx} OR LOWER(category) LIKE $${idx})`);
+    }
+    args.push(Math.min(Math.max(params.limit ?? 50, 1), 200));
+    const sql = `SELECT * FROM company_memory WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC LIMIT $${args.length}`;
+    const res = await this.pool.query(sql, args);
+    return res.rows.map(mapMemoryRow);
+  }
+  async retrieveRelevantMemory(queryText, workspaceId = DEFAULT_WORKSPACE_ID, limit = 6) {
+    const tokens = queryText.toLowerCase().split(/[\s,.;:!?()]+/).map((t) => t.trim()).filter((t) => t.length >= 3).slice(0, 6);
+    const all = await this.listMemory({ workspaceId, limit: 150 });
+    if (tokens.length === 0) return all.slice(0, limit);
+    return all.map((rec) => {
+      const hay = `${rec.title} ${rec.content} ${rec.category} ${rec.moduleId ?? ""}`.toLowerCase();
+      const hits = tokens.reduce((acc, tok) => acc + (hay.includes(tok) ? 1 : 0), 0);
+      const trustBonus = rec.verification === "confirmed" ? 0.5 : 0;
+      return { rec, score: hits + trustBonus };
+    }).filter((item) => item.score >= 1).sort((a, b) => b.score - a.score).slice(0, limit).map((item) => item.rec);
+  }
+  async createMemory(input) {
+    const id = genId("mem");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    await this.pool.query(
+      `INSERT INTO company_memory (id, workspace_id, kind, category, title, content, verification, source, module_id, entity_id, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [
+        id,
+        wsId,
+        input.kind,
+        input.category.trim().slice(0, 80),
+        input.title.trim().slice(0, 180),
+        input.content.trim().slice(0, 3e3),
+        input.verification,
+        input.source.trim().slice(0, 120),
+        input.moduleId ?? null,
+        input.entityId ?? null,
+        now,
+        now
+      ]
+    );
+    return {
+      id,
+      workspaceId: wsId,
+      kind: input.kind,
+      category: input.category,
+      title: input.title,
+      content: input.content,
+      verification: input.verification,
+      source: input.source,
+      moduleId: input.moduleId ?? null,
+      entityId: input.entityId ?? null,
+      createdAt: now,
+      updatedAt: now
+    };
+  }
+  async updateMemory(id, patch, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const existingRes = await this.pool.query(
+      "SELECT * FROM company_memory WHERE id = $1 AND workspace_id = $2",
+      [id, workspaceId]
+    );
+    if (existingRes.rows.length === 0) return null;
+    const prev = mapMemoryRow(existingRes.rows[0]);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const next = {
+      title: patch.title?.trim().slice(0, 180) || prev.title,
+      content: patch.content?.trim().slice(0, 3e3) || prev.content,
+      category: patch.category?.trim().slice(0, 80) || prev.category,
+      verification: patch.verification ?? prev.verification
+    };
+    await this.pool.query(
+      "UPDATE company_memory SET title = $1, content = $2, category = $3, verification = $4, updated_at = $5 WHERE id = $6 AND workspace_id = $7",
+      [next.title, next.content, next.category, next.verification, now, id, workspaceId]
+    );
+    return { ...prev, ...next, updatedAt: now };
+  }
+  async deleteMemory(id, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const res = await this.pool.query(
+      "DELETE FROM company_memory WHERE id = $1 AND workspace_id = $2",
+      [id, workspaceId]
+    );
+    return Number(res.rowCount ?? 0) > 0;
+  }
+  async enqueueEvent(input) {
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const idemKey = input.idempotencyKey || `${wsId}:${input.type}:${input.entityId ?? "none"}:${sha256(input.title).slice(0, 12)}:${Math.floor(Date.now() / 6e4)}`;
+    const existing = await this.pool.query(
+      "SELECT * FROM events WHERE idempotency_key = $1",
+      [idemKey]
+    );
+    if (existing.rows.length > 0) {
+      return { event: mapEventRow(existing.rows[0]), deduplicated: true };
+    }
+    const id = genId("evt");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const maxAttempts = input.maxAttempts ?? 3;
+    const payload = input.payload ?? {};
+    await this.pool.query(
+      `INSERT INTO events
+       (id, workspace_id, idempotency_key, type, severity, title, description, module_id, entity_id, responsible_employee_id, payload_json, status, attempts, max_attempts, next_run_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'pending',0,$12,$13,$14)`,
+      [
+        id,
+        wsId,
+        idemKey,
+        input.type,
+        input.severity,
+        input.title.slice(0, 200),
+        input.description.slice(0, 2e3),
+        input.moduleId,
+        input.entityId ?? null,
+        input.responsibleEmployeeId ?? null,
+        JSON.stringify(payload),
+        maxAttempts,
+        now,
+        now
+      ]
+    );
+    return {
+      event: {
+        id,
+        workspaceId: wsId,
+        idempotencyKey: idemKey,
+        type: input.type,
+        severity: input.severity,
+        title: input.title,
+        description: input.description,
+        moduleId: input.moduleId,
+        entityId: input.entityId ?? null,
+        responsibleEmployeeId: input.responsibleEmployeeId ?? null,
+        payload,
+        status: "pending",
+        attempts: 0,
+        maxAttempts,
+        nextRunAt: now,
+        lastError: null,
+        createdAt: now,
+        processedAt: null
+      },
+      deduplicated: false
+    };
+  }
+  async recoverStuckEvents(nowIso = (/* @__PURE__ */ new Date()).toISOString()) {
+    const res = await this.pool.query(
+      `UPDATE events
+       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL
+       WHERE status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1)`,
+      [nowIso]
+    );
+    return Number(res.rowCount ?? 0);
+  }
+  async claimNextPendingEvent(nowIso = (/* @__PURE__ */ new Date()).toISOString(), leaseOwner = "default-worker", leaseDurationMs = 12e4) {
+    const leaseExpires = new Date(Date.parse(nowIso) + leaseDurationMs).toISOString();
+    const res = await this.pool.query(
+      `WITH candidate AS (
+         SELECT id FROM events
+         WHERE (status = 'pending' AND next_run_at <= $1)
+            OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1))
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE events e
+       SET status = 'processing',
+           attempts = e.attempts + 1,
+           lease_owner = $2,
+           lease_expires_at = $3
+       FROM candidate
+       WHERE e.id = candidate.id
+       RETURNING e.*`,
+      [nowIso, leaseOwner, leaseExpires]
+    );
+    if (res.rows.length === 0) return null;
+    return mapEventRow(res.rows[0]);
+  }
+  async completeEvent(id) {
+    await this.pool.query(
+      "UPDATE events SET status = 'completed', processed_at = $1, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $2",
+      [(/* @__PURE__ */ new Date()).toISOString(), id]
+    );
+  }
+  async failEvent(id, errorMessage) {
+    const res = await this.pool.query(
+      "SELECT attempts, max_attempts FROM events WHERE id = $1",
+      [id]
+    );
+    if (res.rows.length === 0) return "dead_letter";
+    const row = res.rows[0];
+    const exhausted = Number(row.attempts) >= Number(row.max_attempts);
+    const nextStatus = exhausted ? "dead_letter" : "pending";
+    const backoffMs = Math.min(6e4, 5e3 * Math.pow(2, Math.max(0, Number(row.attempts) - 1)));
+    const nextRunAt = new Date(Date.now() + backoffMs).toISOString();
+    await this.pool.query(
+      "UPDATE events SET status = $1, last_error = $2, next_run_at = $3, lease_owner = NULL, lease_expires_at = NULL WHERE id = $4",
+      [nextStatus, errorMessage.slice(0, 600), nextRunAt, id]
+    );
+    return nextStatus;
+  }
+  async listEvents(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50) {
+    const res = await this.pool.query(
+      "SELECT * FROM events WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [workspaceId, Math.min(Math.max(limit, 1), 200)]
+    );
+    return res.rows.map(mapEventRow);
+  }
+  async getEventById(id) {
+    const res = await this.pool.query("SELECT * FROM events WHERE id = $1", [id]);
+    return res.rows[0] ? mapEventRow(res.rows[0]) : null;
+  }
+  async getQueueStats(workspaceId = DEFAULT_WORKSPACE_ID) {
+    const counts = await this.pool.query(
+      "SELECT status, COUNT(*)::text AS cnt FROM events WHERE workspace_id = $1 GROUP BY status",
+      [workspaceId]
+    );
+    const map = new Map(counts.rows.map((r) => [String(r.status), Number(r.cnt)]));
+    const last = await this.pool.query(
+      "SELECT processed_at FROM events WHERE workspace_id = $1 AND status = 'completed' ORDER BY processed_at DESC LIMIT 1",
+      [workspaceId]
+    );
+    return {
+      pending: map.get("pending") ?? 0,
+      processing: map.get("processing") ?? 0,
+      completed: map.get("completed") ?? 0,
+      deadLetter: map.get("dead_letter") ?? 0,
+      lastProcessedAt: last.rows[0]?.processed_at ? new Date(String(last.rows[0].processed_at)).toISOString() : null
+    };
+  }
+  async recordWorkflowRun(run) {
+    const id = genId("wfr");
+    await this.pool.query(
+      `INSERT INTO workflow_runs (id, workspace_id, event_id, rule_id, rule_name, status, steps_json, error, started_at, completed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)`,
+      [
+        id,
+        run.workspaceId,
+        run.eventId,
+        run.ruleId,
+        run.ruleName,
+        run.status,
+        JSON.stringify(run.steps),
+        run.error,
+        run.startedAt,
+        run.completedAt
+      ]
+    );
+    return { id, ...run };
+  }
+  async listWorkflowRuns(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50) {
+    const res = await this.pool.query(
+      "SELECT * FROM workflow_runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT $2",
+      [workspaceId, Math.min(Math.max(limit, 1), 200)]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      eventId: String(r.event_id),
+      ruleId: String(r.rule_id),
+      ruleName: String(r.rule_name),
+      status: String(r.status),
+      steps: parseJsonCol(r.steps_json),
+      error: r.error ? String(r.error) : null,
+      startedAt: new Date(String(r.started_at)).toISOString(),
+      completedAt: r.completed_at ? new Date(String(r.completed_at)).toISOString() : null
+    }));
+  }
+  async createApproval(input) {
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const id = genId("apr");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const expiresAt = new Date(Date.now() + (input.ttlHours ?? 24) * 60 * 60 * 1e3).toISOString();
+    const payloadHash = canonicalHash({
+      actionType: input.actionType,
+      targetEntityId: input.targetEntityId ?? null,
+      payload: input.payload
+    });
+    await this.pool.query(
+      `INSERT INTO approvals
+       (id, workspace_id, source, trigger_text, action_type, permission_level, title, description, reasoning, module_id, target_entity_id, payload_json, payload_hash, status, executed_once, created_at, updated_at, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,'pending',FALSE,$14,$15,$16)`,
+      [
+        id,
+        wsId,
+        input.source,
+        input.trigger,
+        input.actionType,
+        input.permissionLevel,
+        input.title,
+        input.description,
+        input.reasoning,
+        input.moduleId,
+        input.targetEntityId ?? null,
+        JSON.stringify(input.payload),
+        payloadHash,
+        now,
+        now,
+        expiresAt
+      ]
+    );
+    return {
+      id,
+      workspaceId: wsId,
+      source: input.source,
+      trigger: input.trigger,
+      actionType: input.actionType,
+      permissionLevel: input.permissionLevel,
+      title: input.title,
+      description: input.description,
+      reasoning: input.reasoning,
+      moduleId: input.moduleId,
+      targetEntityId: input.targetEntityId ?? null,
+      payload: input.payload,
+      payloadHash,
+      status: "pending",
+      resultMessage: null,
+      executedOnce: false,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt,
+      decidedBy: null
+    };
+  }
+  async getApproval(id, workspaceId) {
+    const res = workspaceId ? await this.pool.query(
+      "SELECT * FROM approvals WHERE id = $1 AND workspace_id = $2",
+      [id, workspaceId]
+    ) : await this.pool.query("SELECT * FROM approvals WHERE id = $1", [id]);
+    return res.rows[0] ? mapPgApprovalRow(res.rows[0]) : null;
+  }
+  async listApprovals(workspaceId = DEFAULT_WORKSPACE_ID, status) {
+    const res = status ? await this.pool.query(
+      "SELECT * FROM approvals WHERE workspace_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200",
+      [workspaceId, status]
+    ) : await this.pool.query(
+      "SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200",
+      [workspaceId]
+    );
+    return res.rows.map(mapPgApprovalRow);
+  }
+  async claimApprovalForExecution(id, workspaceId, decidedBy) {
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const res = await this.pool.query(
+      `UPDATE approvals
+       SET status = 'executing', executed_once = TRUE, decided_by = $1, updated_at = $2
+       WHERE id = $3 AND workspace_id = $4 AND status = 'pending' AND executed_once = FALSE AND expires_at >= $2`,
+      [decidedBy, now, id, workspaceId]
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+  async finalizeApprovalExecution(params) {
+    const res = await this.pool.query(
+      `UPDATE approvals
+       SET status = $1, result_message = $2, updated_at = $3
+       WHERE id = $4 AND workspace_id = $5 AND status = 'executing'`,
+      [params.finalStatus, params.resultMessage.slice(0, 1e3), (/* @__PURE__ */ new Date()).toISOString(), params.id, params.workspaceId]
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+  async markApprovalStatus(params) {
+    const expected = Array.isArray(params.expectedStatus) ? params.expectedStatus : [params.expectedStatus];
+    const res = await this.pool.query(
+      `UPDATE approvals
+       SET status = $1, result_message = $2, decided_by = $3, updated_at = $4
+       WHERE id = $5 AND workspace_id = $6 AND status = ANY($7::text[])`,
+      [
+        params.nextStatus,
+        params.resultMessage.slice(0, 1e3),
+        params.decidedBy,
+        (/* @__PURE__ */ new Date()).toISOString(),
+        params.id,
+        params.workspaceId,
+        expected
+      ]
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+  async resolveManualRecovery(params) {
+    return this.markApprovalStatus({
+      id: params.id,
+      workspaceId: params.workspaceId,
+      expectedStatus: ["failed", "requires_manual_recovery"],
+      nextStatus: params.resolution,
+      resultMessage: `\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0432\u0440\u0443\u0447\u043D\u0443\u044E (${params.resolvedBy}): ${params.note.slice(0, 400)}`,
+      decidedBy: params.resolvedBy
+    });
+  }
+  async recoverStuckExecutingApprovals(staleBeforeIso = (/* @__PURE__ */ new Date()).toISOString(), workspaceId) {
+    const res = workspaceId ? await this.pool.query(
+      `UPDATE approvals
+           SET status = 'requires_manual_recovery',
+               result_message = '\u0412\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043E \u0441\u0431\u043E\u0435\u043C \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0440\u0443\u0447\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430).',
+               updated_at = $1
+           WHERE workspace_id = $2 AND status = 'executing' AND updated_at <= $3`,
+      [(/* @__PURE__ */ new Date()).toISOString(), workspaceId, staleBeforeIso]
+    ) : await this.pool.query(
+      `UPDATE approvals
+           SET status = 'requires_manual_recovery',
+               result_message = '\u0412\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043E \u0441\u0431\u043E\u0435\u043C \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u0440\u0443\u0447\u043D\u0430\u044F \u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0430).',
+               updated_at = $1
+           WHERE status = 'executing' AND updated_at <= $2`,
+      [(/* @__PURE__ */ new Date()).toISOString(), staleBeforeIso]
+    );
+    return Number(res.rowCount ?? 0);
+  }
+  async appendAudit(entry) {
+    const id = genId("iaud");
+    const timestamp = (/* @__PURE__ */ new Date()).toISOString();
+    await this.pool.query(
+      `INSERT INTO immutable_audit
+       (id, workspace_id, timestamp, actor_type, actor_id, initiating_event, target_module, target_entity_id, operation, permission_level, permission_decision, approval_id, payload_hash, status, result_summary, error_message)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      [
+        id,
+        entry.workspaceId,
+        timestamp,
+        entry.actorType,
+        entry.actorId,
+        entry.initiatingEvent.slice(0, 200),
+        entry.targetModule,
+        entry.targetEntityId,
+        entry.operation,
+        entry.permissionLevel,
+        entry.permissionDecision,
+        entry.approvalId,
+        entry.payloadHash,
+        entry.status,
+        entry.resultSummary.slice(0, 1e3),
+        entry.errorMessage ? entry.errorMessage.slice(0, 1e3) : null
+      ]
+    );
+    return { id, timestamp, ...entry };
+  }
+  async listAudit(workspaceId = DEFAULT_WORKSPACE_ID, limit = 100) {
+    const res = await this.pool.query(
+      "SELECT * FROM immutable_audit WHERE workspace_id = $1 ORDER BY timestamp DESC LIMIT $2",
+      [workspaceId, Math.min(Math.max(limit, 1), 300)]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      timestamp: new Date(String(r.timestamp)).toISOString(),
+      actorType: String(r.actor_type),
+      actorId: String(r.actor_id),
+      initiatingEvent: String(r.initiating_event),
+      targetModule: String(r.target_module),
+      targetEntityId: r.target_entity_id ? String(r.target_entity_id) : null,
+      operation: String(r.operation),
+      permissionLevel: String(r.permission_level),
+      permissionDecision: String(r.permission_decision),
+      approvalId: r.approval_id ? String(r.approval_id) : null,
+      payloadHash: r.payload_hash ? String(r.payload_hash) : null,
+      status: String(r.status),
+      resultSummary: String(r.result_summary),
+      errorMessage: r.error_message ? String(r.error_message) : null
+    }));
+  }
+  async getIdempotencyResult(key, workspaceId) {
+    const res = workspaceId ? await this.pool.query(
+      "SELECT result_json FROM idempotency_keys WHERE key = $1 AND workspace_id = $2",
+      [key, workspaceId]
+    ) : await this.pool.query(
+      "SELECT result_json FROM idempotency_keys WHERE key = $1",
+      [key]
+    );
+    return res.rows[0] ? parseJsonCol(res.rows[0].result_json) : null;
+  }
+  async storeIdempotencyResult(key, workspaceId, result) {
+    await this.pool.query(
+      "INSERT INTO idempotency_keys (key, workspace_id, result_json, created_at) VALUES ($1,$2,$3::jsonb,$4) ON CONFLICT (key) DO NOTHING",
+      [key, workspaceId, JSON.stringify(result), (/* @__PURE__ */ new Date()).toISOString()]
+    );
+  }
+  async registerWebhookMessage(externalMessageId, channel, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const res = await this.pool.query(
+      "INSERT INTO provider_webhooks (workspace_id, channel, external_message_id, received_at) VALUES ($1,$2,$3,$4) ON CONFLICT (workspace_id, channel, external_message_id) DO NOTHING",
+      [workspaceId, channel, externalMessageId, (/* @__PURE__ */ new Date()).toISOString()]
+    );
+    return Number(res.rowCount ?? 0) === 1;
+  }
+  async quarantineWebhookMessage(input) {
+    const id = genId("wq");
+    const receivedAt = (/* @__PURE__ */ new Date()).toISOString();
+    await this.pool.query(
+      `INSERT INTO webhook_quarantine (id, channel, external_message_id, sender_external_id, reason, payload_json, received_at)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+      [
+        id,
+        input.channel,
+        input.externalMessageId.slice(0, 200),
+        input.senderExternalId.slice(0, 200),
+        input.reason.slice(0, 160),
+        JSON.stringify(input.payload ?? {}),
+        receivedAt
+      ]
+    );
+    return {
+      id,
+      channel: input.channel,
+      externalMessageId: input.externalMessageId,
+      senderExternalId: input.senderExternalId,
+      reason: input.reason,
+      payload: input.payload,
+      receivedAt
+    };
+  }
+  async listWebhookQuarantine(limit = 50) {
+    const res = await this.pool.query(
+      "SELECT * FROM webhook_quarantine ORDER BY received_at DESC LIMIT $1",
+      [Math.min(Math.max(limit, 1), 200)]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      channel: String(r.channel),
+      externalMessageId: String(r.external_message_id),
+      senderExternalId: String(r.sender_external_id),
+      reason: String(r.reason),
+      payload: parseJsonCol(r.payload_json),
+      receivedAt: new Date(String(r.received_at)).toISOString()
+    }));
+  }
+  async bindChannelClient(workspaceId, channel, externalId, clientId) {
+    await this.pool.query(
+      `INSERT INTO channel_bindings (id, workspace_id, channel, external_id, client_id, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (workspace_id, channel, external_id) DO UPDATE SET client_id = EXCLUDED.client_id`,
+      [genId("chb"), workspaceId, channel, externalId.trim(), clientId, (/* @__PURE__ */ new Date()).toISOString()]
+    );
+  }
+  async findClientByChannelExternalId(channel, externalId, workspaceId) {
+    if (workspaceId) {
+      const res2 = await this.pool.query(
+        "SELECT workspace_id, client_id FROM channel_bindings WHERE workspace_id = $1 AND channel = $2 AND external_id = $3",
+        [workspaceId, channel, externalId.trim()]
+      );
+      return res2.rows[0] ? { workspaceId: res2.rows[0].workspace_id, clientId: res2.rows[0].client_id } : null;
+    }
+    const res = await this.pool.query(
+      "SELECT workspace_id, client_id FROM channel_bindings WHERE channel = $1 AND external_id = $2 LIMIT 2",
+      [channel, externalId.trim()]
+    );
+    if (res.rows.length !== 1) return null;
+    return { workspaceId: res.rows[0].workspace_id, clientId: res.rows[0].client_id };
+  }
+  async resolveWebhookTarget(params) {
+    if (params.explicitWorkspaceId) {
+      if (!await this.workspaceExists(params.explicitWorkspaceId)) {
+        return { resolved: false, reason: "unknown_workspace" };
+      }
+      const binding = await this.findClientByChannelExternalId(
+        params.channel,
+        params.senderExternalId,
+        params.explicitWorkspaceId
+      );
+      if (binding) {
+        if (params.payloadClientId && params.payloadClientId !== binding.clientId) {
+          return { resolved: false, reason: "client_mismatch" };
+        }
+        return {
+          resolved: true,
+          workspaceId: binding.workspaceId,
+          clientId: binding.clientId,
+          matchedBinding: true
+        };
+      }
+      if (params.payloadClientId) {
+        const snap = await this.getWorkspace(params.explicitWorkspaceId);
+        const owns = snap.state.clients.some((c) => c.id === params.payloadClientId);
+        if (!owns) return { resolved: false, reason: "client_mismatch" };
+        return {
+          resolved: true,
+          workspaceId: params.explicitWorkspaceId,
+          clientId: params.payloadClientId,
+          matchedBinding: false
+        };
+      }
+      return { resolved: false, reason: "unbound_external_sender" };
+    }
+    const res = await this.pool.query(
+      "SELECT workspace_id, client_id FROM channel_bindings WHERE channel = $1 AND external_id = $2 LIMIT 2",
+      [params.channel, params.senderExternalId.trim()]
+    );
+    if (res.rows.length === 0) return { resolved: false, reason: "unbound_external_sender" };
+    if (res.rows.length > 1) return { resolved: false, reason: "ambiguous_multi_tenant_sender" };
+    if (params.payloadClientId && params.payloadClientId !== res.rows[0].client_id) {
+      return { resolved: false, reason: "client_mismatch" };
+    }
+    return {
+      resolved: true,
+      workspaceId: res.rows[0].workspace_id,
+      clientId: res.rows[0].client_id,
+      matchedBinding: true
+    };
+  }
+  async listChannelBindings(workspaceId) {
+    const res = await this.pool.query(
+      "SELECT id, channel, external_id, client_id, created_at FROM channel_bindings WHERE workspace_id = $1 ORDER BY created_at DESC",
+      [workspaceId]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      channel: String(r.channel),
+      externalId: String(r.external_id),
+      clientId: String(r.client_id),
+      createdAt: new Date(String(r.created_at)).toISOString()
+    }));
+  }
+  async recordMessageDelivery(input) {
+    const id = genId("dlv");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await this.pool.query(
+      `INSERT INTO message_deliveries (id, workspace_id, channel, conversation_id, recipient, status, external_message_id, error, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        id,
+        input.workspaceId,
+        input.channel,
+        input.conversationId,
+        input.recipient,
+        input.status,
+        input.externalMessageId,
+        input.error,
+        now,
+        now
+      ]
+    );
+    return { id, ...input, createdAt: now, updatedAt: now };
+  }
+  async updateDeliveryStatusByExternalId(params) {
+    const extId = params.externalMessageId.trim();
+    if (!extId) return { updated: false, reason: "not_found" };
+    let targetWs = params.workspaceId;
+    if (!targetWs) {
+      const owners = await this.pool.query(
+        "SELECT DISTINCT workspace_id FROM message_deliveries WHERE channel = $1 AND external_message_id = $2 LIMIT 2",
+        [params.channel, extId]
+      );
+      if (owners.rows.length === 0) return { updated: false, reason: "not_found" };
+      if (owners.rows.length > 1) return { updated: false, reason: "ambiguous_workspace" };
+      targetWs = owners.rows[0].workspace_id;
+    }
+    const res = await this.pool.query(
+      `UPDATE message_deliveries
+       SET status = $1, error = COALESCE($2, error), updated_at = $3
+       WHERE workspace_id = $4 AND channel = $5 AND external_message_id = $6`,
+      [params.status, params.error ?? null, (/* @__PURE__ */ new Date()).toISOString(), targetWs, params.channel, extId]
+    );
+    return Number(res.rowCount ?? 0) > 0 ? { updated: true, workspaceId: targetWs, reason: "updated" } : { updated: false, reason: "not_found" };
+  }
+  async listMessageDeliveries(workspaceId, limit = 50) {
+    const res = await this.pool.query(
+      "SELECT * FROM message_deliveries WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2",
+      [workspaceId, Math.min(Math.max(limit, 1), 200)]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      workspaceId: String(r.workspace_id),
+      channel: String(r.channel),
+      conversationId: r.conversation_id ? String(r.conversation_id) : null,
+      recipient: String(r.recipient),
+      status: String(r.status),
+      externalMessageId: r.external_message_id ? String(r.external_message_id) : null,
+      error: r.error ? String(r.error) : null,
+      createdAt: new Date(String(r.created_at)).toISOString(),
+      updatedAt: new Date(String(r.updated_at)).toISOString()
+    }));
+  }
+  async countUsers() {
+    const res = await this.pool.query("SELECT COUNT(*)::text AS cnt FROM users");
+    return Number(res.rows[0]?.cnt ?? 0);
+  }
+  async claimFirstOwner(input) {
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const email = input.email.trim().toLowerCase();
+    const cleanName = input.name.trim().slice(0, 120);
+    const id = genId("usr");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const passwordHash = hashPassword(input.password);
+    const sessionToken = crypto4.randomBytes(32).toString("hex");
+    const sessionHash = sha256(sessionToken);
+    const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1e3).toISOString();
+    return this.withTx(async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock(78390163)");
+      const countRes = await client.query("SELECT COUNT(*)::text AS cnt FROM users");
+      if (Number(countRes.rows[0]?.cnt ?? 0) > 0) {
+        throw new OwnerExistsError();
+      }
+      const wsRes = await client.query(
+        "SELECT state_json FROM workspaces WHERE id = $1",
+        [wsId]
+      );
+      if (wsRes.rows.length === 0) {
+        const seed = createSeedWorkspace();
+        seed.company.name = (input.companyName || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F").slice(0, 120);
+        await client.query(
+          "INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES ($1,$2,1,$3::jsonb,$4)",
+          [wsId, seed.company.name, JSON.stringify(seed), now]
+        );
+      } else if (input.companyName?.trim()) {
+        const st = parseJsonCol(wsRes.rows[0].state_json);
+        st.company.name = input.companyName.trim().slice(0, 120);
+        await client.query(
+          "UPDATE workspaces SET name = $1, state_json = $2::jsonb, updated_at = $3 WHERE id = $4",
+          [st.company.name, JSON.stringify(st), now, wsId]
+        );
+      }
+      try {
+        await client.query(
+          "INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+          [id, email, cleanName, "owner", wsId, passwordHash, now]
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("idx_users_single_owner")) {
+          throw new OwnerExistsError();
+        }
+        throw err;
+      }
+      await client.query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1,$2,$3,$4)",
+        [sessionHash, id, sessionExpires, now]
+      );
+      return {
+        user: { id, email, name: cleanName, role: "owner", workspaceId: wsId, createdAt: now },
+        token: sessionToken
+      };
+    });
+  }
+  async createUser(input) {
+    const email = input.email.trim().toLowerCase();
+    const id = genId("usr");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    await this.pool.query(
+      "INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+      [id, email, input.name.trim().slice(0, 120), input.role, wsId, hashPassword(input.password), now]
+    );
+    return { id, email, name: input.name.trim(), role: input.role, workspaceId: wsId, createdAt: now };
+  }
+  async authenticateUser(email, password) {
+    const res = await this.pool.query("SELECT * FROM users WHERE email = $1", [
+      email.trim().toLowerCase()
+    ]);
+    const row = res.rows[0];
+    if (!row || !verifyPassword(password, String(row.password_hash))) return null;
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      role: String(row.role),
+      workspaceId: String(row.workspace_id),
+      createdAt: new Date(String(row.created_at)).toISOString()
+    };
+  }
+  async createSession(userId) {
+    const token = crypto4.randomBytes(32).toString("hex");
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const expires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1e3).toISOString();
+    await this.pool.query(
+      "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1,$2,$3,$4)",
+      [sha256(token), userId, expires, now]
+    );
+    return token;
+  }
+  async listUsersByWorkspace(workspaceId) {
+    const res = await this.pool.query(
+      "SELECT id, email, name, role, workspace_id, created_at FROM users WHERE workspace_id = $1 ORDER BY created_at ASC",
+      [workspaceId]
+    );
+    return res.rows.map((r) => ({
+      id: String(r.id),
+      email: String(r.email),
+      name: String(r.name),
+      role: String(r.role),
+      workspaceId: String(r.workspace_id),
+      createdAt: new Date(String(r.created_at)).toISOString()
+    }));
+  }
+  async updateUserRole(userId, workspaceId, nextRole) {
+    const res = await this.pool.query(
+      "UPDATE users SET role = $1 WHERE id = $2 AND workspace_id = $3 RETURNING id, email, name, role, workspace_id, created_at",
+      [nextRole, userId, workspaceId]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      role: String(row.role),
+      workspaceId: String(row.workspace_id),
+      createdAt: new Date(String(row.created_at)).toISOString()
+    };
+  }
+  async createInvitation(input) {
+    const inviteToken = crypto4.randomBytes(24).toString("hex");
+    const tokenHash = sha256(inviteToken);
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const expires = new Date(Date.now() + (input.ttlHours ?? 72) * 60 * 60 * 1e3).toISOString();
+    const email = input.email.trim().toLowerCase();
+    await this.pool.query(
+      "INSERT INTO invitations (token_hash, workspace_id, email, role, created_by, expires_at, used_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,NULL,$7)",
+      [tokenHash, input.workspaceId, email, input.role, input.createdBy, expires, now]
+    );
+    return {
+      inviteToken,
+      record: {
+        tokenHash,
+        workspaceId: input.workspaceId,
+        email,
+        role: input.role,
+        createdBy: input.createdBy,
+        expiresAt: expires,
+        usedAt: null,
+        createdAt: now
+      }
+    };
+  }
+  async listInvitations(workspaceId) {
+    const res = await this.pool.query(
+      "SELECT workspace_id, email, role, created_by, expires_at, used_at, created_at FROM invitations WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 50",
+      [workspaceId]
+    );
+    return res.rows.map((r) => ({
+      workspaceId: String(r.workspace_id),
+      email: String(r.email),
+      role: String(r.role),
+      createdBy: String(r.created_by),
+      expiresAt: new Date(String(r.expires_at)).toISOString(),
+      usedAt: r.used_at ? new Date(String(r.used_at)).toISOString() : null,
+      createdAt: new Date(String(r.created_at)).toISOString()
+    }));
+  }
+  async acceptInvitation(params) {
+    const tokenHash = sha256(params.inviteToken.trim());
+    return this.withTx(async (client) => {
+      const invRes = await client.query(
+        "SELECT * FROM invitations WHERE token_hash = $1 FOR UPDATE",
+        [tokenHash]
+      );
+      const inv = invRes.rows[0];
+      if (!inv) throw new Error("\u041F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E.");
+      if (inv.used_at) throw new Error("\u041F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435 \u0443\u0436\u0435 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u043D\u043E.");
+      if (new Date(String(inv.expires_at)).getTime() < Date.now()) {
+        throw new Error("\u0421\u0440\u043E\u043A \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u044F \u0438\u0441\u0442\u0451\u043A.");
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      await client.query("UPDATE invitations SET used_at = $1 WHERE token_hash = $2", [now, tokenHash]);
+      const id = genId("usr");
+      const wsId = String(inv.workspace_id);
+      const email = String(inv.email).toLowerCase();
+      const role = String(inv.role);
+      const cleanName = params.name.trim().slice(0, 120);
+      await client.query(
+        "INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        [id, email, cleanName, role, wsId, hashPassword(params.password), now]
+      );
+      return { id, email, name: cleanName, role, workspaceId: wsId, createdAt: now };
+    });
+  }
+  async getUserBySessionToken(token) {
+    if (!token) return null;
+    const tokenHash = sha256(token);
+    const res = await this.pool.query(
+      `SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.created_at, s.expires_at, s.revoked_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1`,
+      [tokenHash]
+    );
+    const row = res.rows[0];
+    if (!row || row.revoked_at) return null;
+    if (new Date(String(row.expires_at)).getTime() < Date.now()) {
+      await this.pool.query("DELETE FROM sessions WHERE token_hash = $1", [tokenHash]);
+      return null;
+    }
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      role: String(row.role),
+      workspaceId: String(row.workspace_id),
+      createdAt: new Date(String(row.created_at)).toISOString()
+    };
+  }
+  async deleteSession(token) {
+    await this.pool.query("UPDATE sessions SET revoked_at = $1 WHERE token_hash = $2", [
+      (/* @__PURE__ */ new Date()).toISOString(),
+      sha256(token)
+    ]);
+  }
+  async revokeUserSessions(userId) {
+    const res = await this.pool.query(
+      "UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL",
+      [(/* @__PURE__ */ new Date()).toISOString(), userId]
+    );
+    return Number(res.rowCount ?? 0);
+  }
+  async checkPolicy(level, workspaceId = DEFAULT_WORKSPACE_ID) {
+    const ws = await this.getWorkspace(workspaceId);
+    const policy = ws.state.ai.permissions;
+    if (level === "sensitive" && policy.sensitive === "auto") {
+      return "approval";
+    }
+    return policy[level] ?? "approval";
+  }
+};
 
 // server/orchestrator.ts
 function withTimeout(promise, ms, label) {
@@ -4188,7 +5839,7 @@ async function runCompanyAiOrchestrator(params) {
   const timeoutMs = params.timeoutMs ?? Number(process.env.AI_TIMEOUT_MS || 75e3);
   const deadline = Date.now() + timeoutMs;
   const historyText = (params.history ?? []).slice(-6).map((h) => `${h.role === "assistant" ? "Company AI" : "\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C"}: ${String(h.content ?? "").slice(0, 400)}`).join("\n");
-  const relevantMemory = params.db.retrieveRelevantMemory(params.question, params.workspaceId, 6);
+  const relevantMemory = await params.db.retrieveRelevantMemory(params.question, params.workspaceId, 6);
   const metricsRes = await agentToolRegistry.execute({
     db: params.db,
     name: "getCompanyMetrics",
@@ -4325,7 +5976,7 @@ ${params.question}`
 }
 
 // server/worker.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 
 // server/aiEventAnalyzer.ts
 var EVENT_ANALYSIS_SCHEMA = {
@@ -4375,8 +6026,8 @@ function withTimeout2(promise, ms, label) {
     );
   });
 }
-function gatherEventCrossModuleContext(db, event) {
-  const ws = db.getWorkspace(event.workspaceId).state;
+async function gatherEventCrossModuleContext(db, event) {
+  const ws = (await db.getWorkspace(event.workspaceId)).state;
   const evidenceUsed = [];
   const related = { moduleId: event.moduleId };
   if (event.entityId) {
@@ -4414,7 +6065,7 @@ function gatherEventCrossModuleContext(db, event) {
       evidenceUsed.push(`task:${task.id}`);
     }
   }
-  const relevantMemory = db.retrieveRelevantMemory(`${event.title} ${event.description}`, event.workspaceId, 4);
+  const relevantMemory = await db.retrieveRelevantMemory(`${event.title} ${event.description}`, event.workspaceId, 4);
   if (relevantMemory.length > 0) {
     related.companyMemory = relevantMemory.map((m) => ({
       kind: m.kind,
@@ -4435,7 +6086,7 @@ function shouldUseGeminiForEvent(event) {
 }
 async function analyzeEventWithAi(params) {
   const { db, event, aiClient, modelName = process.env.GEMINI_MODEL || "gemini-helium", timeoutMs = 45e3 } = params;
-  const { contextObj, evidenceUsed } = gatherEventCrossModuleContext(db, event);
+  const { contextObj, evidenceUsed } = await gatherEventCrossModuleContext(db, event);
   const det = classifyTextDeterministic(`${event.title} ${event.description}`);
   const deterministicFallback = (note) => {
     const isCritical = event.severity === "critical" || det.shouldEscalate;
@@ -4715,20 +6366,290 @@ function detectCompanyAlerts(state, referenceDateIso) {
 }
 
 // server/worker.ts
+async function getGcpAccessToken(fetchFn = fetch) {
+  const staticToken = process.env.GOOGLE_ACCESS_TOKEN?.trim();
+  if (staticToken) return staticToken;
+  try {
+    const res = await fetchFn(
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+      {
+        headers: { "Metadata-Flavor": "Google" },
+        signal: AbortSignal.timeout(1500)
+      }
+    );
+    if (!res.ok) return null;
+    const json = await res.json();
+    return json.access_token?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+function signWorkerPushPayload(rawBody, secret) {
+  return "sha256=" + crypto5.createHmac("sha256", secret).update(rawBody).digest("hex");
+}
+function verifyWorkerPushSignature(rawBody, signatureHeader) {
+  const secret = process.env.WORKER_PUSH_SECRET?.trim();
+  if (!secret) {
+    return { valid: false, reason: "WORKER_PUSH_SECRET \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D \u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0435." };
+  }
+  if (!signatureHeader || !signatureHeader.startsWith("sha256=")) {
+    return { valid: false, reason: "\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 \u0438\u043B\u0438 \u043D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u0435\u043D \u0437\u0430\u0433\u043E\u043B\u043E\u0432\u043E\u043A X-Worker-Push-Signature." };
+  }
+  const expected = signWorkerPushPayload(rawBody, secret);
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(signatureHeader.trim(), "utf8");
+  if (a.length !== b.length || !crypto5.timingSafeEqual(a, b)) {
+    return { valid: false, reason: "\u041F\u043E\u0434\u043F\u0438\u0441\u044C worker push-\u0437\u0430\u043F\u0440\u043E\u0441\u0430 \u043D\u0435\u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0442\u0435\u043B\u044C\u043D\u0430." };
+  }
+  return { valid: true };
+}
+var LocalDatabaseQueue = class {
+  constructor(db) {
+    this.mode = "local_in_process_worker";
+    this.db = db;
+  }
+  async enqueue(task) {
+    return { enqueued: true, remoteTaskId: task.eventId };
+  }
+  async verifyConnection() {
+    const health = await this.db.checkHealth();
+    return {
+      mode: this.mode,
+      durableExternalQueue: false,
+      providerLabel: `\u041B\u043E\u043A\u0430\u043B\u044C\u043D\u0430\u044F lease-\u043E\u0447\u0435\u0440\u0435\u0434\u044C \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (${this.db.providerName})`,
+      state: health.ok ? "connected" : "error",
+      reachable: health.ok,
+      details: health.ok ? "\u0411\u0414-\u043E\u0447\u0435\u0440\u0435\u0434\u044C \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430 \u0438 \u0438\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0435\u0442\u0441\u044F \u0441 lease-\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u043A\u0430\u043C\u0438." : health.error || "\u0411\u0414-\u043E\u0447\u0435\u0440\u0435\u0434\u044C \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u0430.",
+      warning: "\u0412\u043D\u0435\u0448\u043D\u044F\u044F \u043E\u0447\u0435\u0440\u0435\u0434\u044C (Cloud Tasks / Pub/Sub) \u043D\u0435 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0430. \u0421\u043E\u0431\u044B\u0442\u0438\u044F \u0438\u0441\u043F\u043E\u043B\u043D\u044F\u044E\u0442\u0441\u044F \u0432\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u044B\u043C \u0432\u043E\u0440\u043A\u0435\u0440\u043E\u043C \u0447\u0435\u0440\u0435\u0437 \u0442\u0430\u0431\u043B\u0438\u0446\u0443 events."
+    };
+  }
+};
+var GoogleCloudTasksQueue = class {
+  constructor(options) {
+    this.mode = "cloud_tasks";
+    this.queueResource = options.queueResource.trim();
+    this.targetBaseUrl = (options.targetBaseUrl ?? process.env.APP_URL ?? "").replace(/\/+$/, "");
+    this.pushSecret = options.pushSecret ?? process.env.WORKER_PUSH_SECRET?.trim() ?? "";
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.tokenProvider = options.tokenProvider ?? (() => getGcpAccessToken(this.fetchFn));
+  }
+  async enqueue(task) {
+    if (!this.targetBaseUrl) {
+      throw new Error("APP_URL \u043D\u0435 \u0437\u0430\u0434\u0430\u043D \u0434\u043B\u044F \u0434\u043E\u0441\u0442\u0430\u0432\u043A\u0438 \u0437\u0430\u0434\u0430\u0447 Cloud Tasks.");
+    }
+    const token = await this.tokenProvider();
+    if (!token) {
+      throw new Error("\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 OAuth-\u0442\u043E\u043A\u0435\u043D GCP \u0434\u043B\u044F \u0432\u044B\u0437\u043E\u0432\u0430 Cloud Tasks API.");
+    }
+    const payloadStr = JSON.stringify(task);
+    const headers = { "Content-Type": "application/json" };
+    if (this.pushSecret) {
+      headers["X-Worker-Push-Signature"] = signWorkerPushPayload(payloadStr, this.pushSecret);
+    }
+    const res = await this.fetchFn(`https://cloudtasks.googleapis.com/v2/${this.queueResource}/tasks`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        task: {
+          httpRequest: {
+            httpMethod: "POST",
+            url: `${this.targetBaseUrl}/api/worker/push`,
+            headers,
+            body: Buffer.from(payloadStr, "utf8").toString("base64")
+          }
+        }
+      }),
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`Cloud Tasks API error ${res.status}: ${txt.slice(0, 200)}`);
+    }
+    const json = await res.json();
+    return { enqueued: true, remoteTaskId: json.name };
+  }
+  async verifyConnection() {
+    if (!/^projects\/[^/]+\/locations\/[^/]+\/queues\/[^/]+$/.test(this.queueResource)) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Cloud Tasks (${this.queueResource})`,
+        state: "error",
+        reachable: false,
+        details: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442 CLOUD_TASKS_QUEUE (\u043E\u0436\u0438\u0434\u0430\u0435\u0442\u0441\u044F projects/<p>/locations/<l>/queues/<q>).",
+        warning: "\u0418\u0441\u043F\u0440\u0430\u0432\u044C\u0442\u0435 \u0444\u043E\u0440\u043C\u0430\u0442 CLOUD_TASKS_QUEUE."
+      };
+    }
+    const token = await this.tokenProvider();
+    if (!token) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Cloud Tasks (${this.queueResource})`,
+        state: "configured",
+        reachable: false,
+        details: "CLOUD_TASKS_QUEUE \u0437\u0430\u0434\u0430\u043D, \u043D\u043E GCP OAuth/Metadata \u0442\u043E\u043A\u0435\u043D \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u0438.",
+        warning: "\u0412\u043D\u0435\u0448\u043D\u044F\u044F \u043E\u0447\u0435\u0440\u0435\u0434\u044C \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u0430 \u0432 env, \u043D\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0438\u0436\u0438\u043C\u0430 \u0431\u0435\u0437 GCP credentials."
+      };
+    }
+    try {
+      const res = await this.fetchFn(`https://cloudtasks.googleapis.com/v2/${this.queueResource}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(4e3)
+      });
+      if (!res.ok) {
+        return {
+          mode: this.mode,
+          durableExternalQueue: false,
+          providerLabel: `Cloud Tasks (${this.queueResource})`,
+          state: "error",
+          reachable: false,
+          details: `Cloud Tasks API \u0432\u0435\u0440\u043D\u0443\u043B HTTP ${res.status}.`
+        };
+      }
+      return {
+        mode: this.mode,
+        durableExternalQueue: true,
+        providerLabel: `Cloud Tasks (${this.queueResource})`,
+        state: "connected",
+        reachable: true,
+        details: "\u041E\u0447\u0435\u0440\u0435\u0434\u044C Cloud Tasks \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0430 \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u043C \u0437\u0430\u043F\u0440\u043E\u0441\u043E\u043C API."
+      };
+    } catch (err) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Cloud Tasks (${this.queueResource})`,
+        state: "error",
+        reachable: false,
+        details: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A Cloud Tasks."
+      };
+    }
+  }
+};
+var GooglePubSubQueue = class {
+  constructor(options) {
+    this.mode = "pubsub";
+    this.topicResource = options.topicResource.trim();
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.tokenProvider = options.tokenProvider ?? (() => getGcpAccessToken(this.fetchFn));
+  }
+  async enqueue(task) {
+    const token = await this.tokenProvider();
+    if (!token) {
+      throw new Error("\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 OAuth-\u0442\u043E\u043A\u0435\u043D GCP \u0434\u043B\u044F \u043F\u0443\u0431\u043B\u0438\u043A\u0430\u0446\u0438\u0438 \u0432 Pub/Sub.");
+    }
+    const res = await this.fetchFn(`https://pubsub.googleapis.com/v1/${this.topicResource}:publish`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        messages: [
+          {
+            data: Buffer.from(JSON.stringify(task), "utf8").toString("base64"),
+            attributes: { workspaceId: task.workspaceId, eventId: task.eventId }
+          }
+        ]
+      }),
+      signal: AbortSignal.timeout(8e3)
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => "");
+      throw new Error(`Pub/Sub publish error ${res.status}: ${txt.slice(0, 200)}`);
+    }
+    const json = await res.json();
+    return { enqueued: true, remoteTaskId: json.messageIds?.[0] };
+  }
+  async verifyConnection() {
+    if (!/^projects\/[^/]+\/topics\/[^/]+$/.test(this.topicResource)) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Pub/Sub (${this.topicResource})`,
+        state: "error",
+        reachable: false,
+        details: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 \u0444\u043E\u0440\u043C\u0430\u0442 PUBSUB_TOPIC (\u043E\u0436\u0438\u0434\u0430\u0435\u0442\u0441\u044F projects/<p>/topics/<t>)."
+      };
+    }
+    const token = await this.tokenProvider();
+    if (!token) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Pub/Sub (${this.topicResource})`,
+        state: "configured",
+        reachable: false,
+        details: "PUBSUB_TOPIC \u0437\u0430\u0434\u0430\u043D, \u043D\u043E GCP OAuth/Metadata \u0442\u043E\u043A\u0435\u043D \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D \u0432 \u0442\u0435\u043A\u0443\u0449\u0435\u043C \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u0438.",
+        warning: "\u0422\u043E\u043F\u0438\u043A Pub/Sub \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D \u0432 env, \u043D\u043E \u043D\u0435\u0434\u043E\u0441\u0442\u0438\u0436\u0438\u043C \u0431\u0435\u0437 GCP credentials."
+      };
+    }
+    try {
+      const res = await this.fetchFn(`https://pubsub.googleapis.com/v1/${this.topicResource}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(4e3)
+      });
+      if (!res.ok) {
+        return {
+          mode: this.mode,
+          durableExternalQueue: false,
+          providerLabel: `Pub/Sub (${this.topicResource})`,
+          state: "error",
+          reachable: false,
+          details: `Pub/Sub API \u0432\u0435\u0440\u043D\u0443\u043B HTTP ${res.status}.`
+        };
+      }
+      return {
+        mode: this.mode,
+        durableExternalQueue: true,
+        providerLabel: `Pub/Sub (${this.topicResource})`,
+        state: "connected",
+        reachable: true,
+        details: "\u0422\u043E\u043F\u0438\u043A Pub/Sub \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0451\u043D \u0440\u0435\u0430\u043B\u044C\u043D\u044B\u043C \u0437\u0430\u043F\u0440\u043E\u0441\u043E\u043C API."
+      };
+    } catch (err) {
+      return {
+        mode: this.mode,
+        durableExternalQueue: false,
+        providerLabel: `Pub/Sub (${this.topicResource})`,
+        state: "error",
+        reachable: false,
+        details: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u043A Pub/Sub."
+      };
+    }
+  }
+};
+function createExecutionQueue(db) {
+  const cloudTasks = process.env.CLOUD_TASKS_QUEUE?.trim();
+  if (cloudTasks) {
+    return new GoogleCloudTasksQueue({ queueResource: cloudTasks });
+  }
+  const pubsubTopic = process.env.PUBSUB_TOPIC?.trim();
+  if (pubsubTopic) {
+    return new GooglePubSubQueue({ topicResource: pubsubTopic });
+  }
+  return new LocalDatabaseQueue(db);
+}
 function getExecutionEngineStatus() {
   const cloudTasks = process.env.CLOUD_TASKS_QUEUE?.trim();
   const pubsubTopic = process.env.PUBSUB_TOPIC?.trim();
   if (cloudTasks || pubsubTopic) {
     return {
       mode: "external_queue_configured",
-      durableExternalQueue: true,
-      providerLabel: cloudTasks ? `Cloud Tasks (${cloudTasks})` : `Pub/Sub (${pubsubTopic})`
+      durableExternalQueue: false,
+      // Reachability is only proven via verifyExecutionQueueConnection()
+      providerLabel: cloudTasks ? `Cloud Tasks (${cloudTasks})` : `Pub/Sub (${pubsubTopic})`,
+      warning: "\u041D\u0430\u043B\u0438\u0447\u0438\u0435 \u043F\u0435\u0440\u0435\u043C\u0435\u043D\u043D\u043E\u0439 \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u044F \u043D\u0435 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0430\u0435\u0442 \u0434\u043E\u0441\u0442\u0443\u043F\u043D\u043E\u0441\u0442\u044C \u043E\u0447\u0435\u0440\u0435\u0434\u0438 \u0431\u0435\u0437 live-\u043F\u0440\u043E\u0432\u0435\u0440\u043A\u0438."
     };
   }
   return {
     mode: "local_in_process_worker",
     durableExternalQueue: false,
-    providerLabel: "\u0412\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u044B\u0439 \u0444\u043E\u043D\u043E\u0432\u044B\u0439 \u0432\u043E\u0440\u043A\u0435\u0440 \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (SQLite lease queue)",
+    providerLabel: "\u0412\u0441\u0442\u0440\u043E\u0435\u043D\u043D\u044B\u0439 \u0444\u043E\u043D\u043E\u0432\u044B\u0439 \u0432\u043E\u0440\u043A\u0435\u0440 \u043F\u0440\u043E\u0446\u0435\u0441\u0441\u0430 (DB lease queue)",
     warning: "\u0412\u043D\u0435\u0448\u043D\u044F\u044F \u043E\u0447\u0435\u0440\u0435\u0434\u044C (Cloud Tasks / Pub/Sub) \u043D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u0430. \u0414\u043B\u044F multi-instance production \u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044F \u043F\u043E\u0434\u043A\u043B\u044E\u0447\u0438\u0442\u044C \u0440\u0430\u0441\u043F\u0440\u0435\u0434\u0435\u043B\u0451\u043D\u043D\u0443\u044E \u043E\u0447\u0435\u0440\u0435\u0434\u044C."
   };
 }
@@ -4742,39 +6663,59 @@ var EventWorker = class {
     this.processedThisBoot = 0;
     this.failedThisBoot = 0;
     this.db = db;
-    this.workerId = options?.workerId ?? `worker-${crypto4.randomBytes(4).toString("hex")}`;
+    this.workerId = options?.workerId ?? `worker-${crypto5.randomBytes(4).toString("hex")}`;
     this.pollIntervalMs = options?.pollIntervalMs ?? Number(process.env.EVENT_WORKER_INTERVAL_MS || 8e3);
     this.scanIntervalMs = options?.scanIntervalMs ?? Number(process.env.SCHEDULED_SCAN_INTERVAL_MS || 3e5);
     this.leaseDurationMs = options?.leaseDurationMs ?? 12e4;
     this.aiClientProvider = options?.aiClientProvider ?? (() => null);
+    this.queue = options?.executionQueue ?? createExecutionQueue(db);
+  }
+  getExecutionQueue() {
+    return this.queue;
+  }
+  async dispatchQueuedEvent(event) {
+    return this.queue.enqueue({
+      eventId: event.id,
+      workspaceId: event.workspaceId,
+      eventType: event.type,
+      idempotencyKey: event.idempotencyKey
+    });
   }
   start() {
     if (this.pollTimer) return;
-    const recovered = this.db.recoverStuckEvents();
-    if (recovered > 0) {
-      this.db.appendAudit({
-        workspaceId: DEFAULT_WORKSPACE_ID,
-        actorType: "worker",
-        actorId: this.workerId,
-        initiatingEvent: "server_restart_recovery",
-        targetModule: "company",
-        targetEntityId: null,
-        operation: "recover_stuck_events",
-        permissionLevel: "system",
-        permissionDecision: "auto",
-        approvalId: null,
-        payloadHash: null,
-        status: "ok",
-        resultSummary: `\u0412\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E ${recovered} \u043F\u0440\u0435\u0440\u0432\u0430\u043D\u043D\u044B\u0445 \u0441\u043E\u0431\u044B\u0442\u0438\u0439 \u0441 \u0438\u0441\u0442\u0435\u043A\u0448\u0438\u043C lease \u043F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430.`,
-        errorMessage: null
-      });
-    }
+    void this.recoverOnBoot();
     this.pollTimer = setInterval(() => {
       void this.tick();
     }, this.pollIntervalMs);
     this.scanTimer = setInterval(() => {
-      this.runScheduledScan(DEFAULT_WORKSPACE_ID);
+      void this.runScheduledScanAll();
     }, this.scanIntervalMs);
+  }
+  async recoverOnBoot() {
+    try {
+      const recoveredEvents = await this.db.recoverStuckEvents();
+      const staleApprovalCutoff = new Date(Date.now() - 5 * 6e4).toISOString();
+      const recoveredApprovals = await this.db.recoverStuckExecutingApprovals(staleApprovalCutoff);
+      if (recoveredEvents > 0 || recoveredApprovals > 0) {
+        await this.db.appendAudit({
+          workspaceId: DEFAULT_WORKSPACE_ID,
+          actorType: "worker",
+          actorId: this.workerId,
+          initiatingEvent: "server_restart_recovery",
+          targetModule: "company",
+          targetEntityId: null,
+          operation: "recover_stuck_state",
+          permissionLevel: "system",
+          permissionDecision: "auto",
+          approvalId: null,
+          payloadHash: null,
+          status: "ok",
+          resultSummary: `\u041F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E \u0441\u043E\u0431\u044B\u0442\u0438\u0439: ${recoveredEvents}; \u043F\u0435\u0440\u0435\u0432\u0435\u0434\u0435\u043D\u043E \u0432 \u0440\u0443\u0447\u043D\u043E\u0435 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u0435 \u0437\u0430\u0441\u0442\u0440\u044F\u0432\u0448\u0438\u0445 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u0439: ${recoveredApprovals}.`,
+          errorMessage: null
+        });
+      }
+    } catch {
+    }
   }
   stop() {
     if (this.pollTimer) {
@@ -4799,15 +6740,15 @@ var EventWorker = class {
       failedThisBoot: this.failedThisBoot
     };
   }
-  runScheduledScan(workspaceId = DEFAULT_WORKSPACE_ID, referenceDateIso) {
-    const snap = this.db.getWorkspace(workspaceId);
+  async runScheduledScan(workspaceId = DEFAULT_WORKSPACE_ID, referenceDateIso) {
+    const snap = await this.db.getWorkspace(workspaceId);
     const alerts = detectCompanyAlerts(snap.state, referenceDateIso);
     const dayKey = (referenceDateIso ?? (/* @__PURE__ */ new Date()).toISOString()).slice(0, 10);
     let enqueued = 0;
     let deduplicated = 0;
     for (const alert of alerts) {
       const type = alert.category === "production" ? "production_delay" : alert.category === "sales" ? "deal_inactivity" : alert.category === "finance" ? "payment_overdue" : alert.category === "tasks" ? "task_overdue" : alert.category === "kpi" ? "kpi_deviation" : "new_message";
-      const res = this.db.enqueueEvent({
+      const res = await this.db.enqueueEvent({
         workspaceId,
         idempotencyKey: `scan:${workspaceId}:${dayKey}:${type}:${alert.entityId ?? alert.id}`,
         type,
@@ -4825,13 +6766,38 @@ var EventWorker = class {
     this.lastScanAt = (/* @__PURE__ */ new Date()).toISOString();
     return { enqueued, deduplicated };
   }
+  async runScheduledScanAll(referenceDateIso) {
+    const workspaceIds = await this.db.listActiveWorkspaceIds();
+    let enqueued = 0;
+    let deduplicated = 0;
+    const errors = [];
+    for (const wsId of workspaceIds) {
+      try {
+        const res = await this.runScheduledScan(wsId, referenceDateIso);
+        enqueued += res.enqueued;
+        deduplicated += res.deduplicated;
+      } catch (err) {
+        errors.push({
+          workspaceId: wsId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+    this.lastScanAt = (/* @__PURE__ */ new Date()).toISOString();
+    return {
+      scannedWorkspaces: workspaceIds.length - errors.length,
+      enqueued,
+      deduplicated,
+      errors
+    };
+  }
   async tick(maxBatch = 10) {
     if (this.isTicking) return 0;
     this.isTicking = true;
     let processed = 0;
     try {
       for (let i = 0; i < maxBatch; i++) {
-        const evt = this.db.claimNextPendingEvent(
+        const evt = await this.db.claimNextPendingEvent(
           (/* @__PURE__ */ new Date()).toISOString(),
           this.workerId,
           this.leaseDurationMs
@@ -4848,14 +6814,14 @@ var EventWorker = class {
   }
   async processEvent(event, options) {
     const startedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const snap = this.db.getWorkspace(event.workspaceId);
+    const snap = await this.db.getWorkspace(event.workspaceId);
     const ws = snap.state;
     const matchedRules = ws.ai.workflowRules.filter(
       (r) => r.enabled && r.trigger === event.type
     );
     try {
       if (matchedRules.length === 0) {
-        this.db.recordWorkflowRun({
+        await this.db.recordWorkflowRun({
           workspaceId: event.workspaceId,
           eventId: event.id,
           ruleId: "none",
@@ -4869,7 +6835,7 @@ var EventWorker = class {
           startedAt,
           completedAt: (/* @__PURE__ */ new Date()).toISOString()
         });
-        this.db.completeEvent(event.id);
+        await this.db.completeEvent(event.id);
         this.processedThisBoot += 1;
         return;
       }
@@ -4901,7 +6867,7 @@ var EventWorker = class {
           }
         ];
         const shouldEscalate = analysis.shouldEscalate || analysis.insufficientEvidence || event.severity === "critical";
-        const decision = this.db.checkPolicy(rule.permissionLevel, event.workspaceId);
+        const decision = await this.db.checkPolicy(rule.permissionLevel, event.workspaceId);
         const allowAuto = decision === "auto" && rule.autoRunLowRisk && !shouldEscalate && !analysis.needsHumanAttention && rule.actionType === "create_task";
         const toolName = rule.actionType === "flag_risk" || analysis.suggestedTool === "flagBusinessRisk" ? "flagBusinessRisk" : "createTask";
         const toolArgs = {
@@ -4932,7 +6898,7 @@ var EventWorker = class {
             detail: String(execResult.result.message ?? "\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u0435 \u0447\u0435\u043B\u043E\u0432\u0435\u043A\u0430."),
             timestamp: (/* @__PURE__ */ new Date()).toISOString()
           });
-          this.db.recordWorkflowRun({
+          await this.db.recordWorkflowRun({
             workspaceId: event.workspaceId,
             eventId: event.id,
             ruleId: rule.id,
@@ -4950,7 +6916,7 @@ var EventWorker = class {
             detail: String(execResult.result.summary ?? "\u0412\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u043E."),
             timestamp: (/* @__PURE__ */ new Date()).toISOString()
           });
-          this.db.recordWorkflowRun({
+          await this.db.recordWorkflowRun({
             workspaceId: event.workspaceId,
             eventId: event.id,
             ruleId: rule.id,
@@ -4968,7 +6934,7 @@ var EventWorker = class {
             detail: String(execResult.result.error ?? "\u041E\u0448\u0438\u0431\u043A\u0430 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u044F."),
             timestamp: (/* @__PURE__ */ new Date()).toISOString()
           });
-          this.db.recordWorkflowRun({
+          await this.db.recordWorkflowRun({
             workspaceId: event.workspaceId,
             eventId: event.id,
             ruleId: rule.id,
@@ -4980,21 +6946,21 @@ var EventWorker = class {
             completedAt: (/* @__PURE__ */ new Date()).toISOString()
           });
         }
-        const latest = this.db.getWorkspace(event.workspaceId);
+        const latest = await this.db.getWorkspace(event.workspaceId);
         const ruleRef = latest.state.ai.workflowRules.find((r) => r.id === rule.id);
         if (ruleRef) {
           ruleRef.executionCount += 1;
           ruleRef.lastTriggeredAt = (/* @__PURE__ */ new Date()).toISOString();
-          this.db.saveWorkspace(latest.state, latest.version, event.workspaceId);
+          await this.db.saveWorkspace(latest.state, latest.version, event.workspaceId);
         }
       }
-      this.db.completeEvent(event.id);
+      await this.db.completeEvent(event.id);
       this.processedThisBoot += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "\u0421\u0431\u043E\u0439 \u043E\u0431\u0440\u0430\u0431\u043E\u0442\u043A\u0438 \u0441\u043E\u0431\u044B\u0442\u0438\u044F \u0432 \u0432\u043E\u0440\u043A\u0435\u0440\u0435.";
-      const nextStatus = this.db.failEvent(event.id, msg);
+      const nextStatus = await this.db.failEvent(event.id, msg);
       this.failedThisBoot += 1;
-      this.db.appendAudit({
+      await this.db.appendAudit({
         workspaceId: event.workspaceId,
         actorType: "worker",
         actorId: this.workerId,
@@ -5016,7 +6982,7 @@ var EventWorker = class {
 
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path2.dirname(__filename);
+var __dirname = path3.dirname(__filename);
 var PORT = Number(process.env.PORT || 3e3);
 var MODEL_NAME = process.env.GEMINI_MODEL || "gemini-helium";
 var AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS || 75e3);
@@ -5117,15 +7083,18 @@ var DRAFT_RESPONSE_SCHEMA = {
     "suggestedFollowUpTask"
   ]
 };
-function buildAuthenticatedIntegrationHealth(db, worker, workspaceId) {
+async function buildAuthenticatedIntegrationHealth(db, worker, workspaceId) {
   const aiConfigured = Boolean(getGeminiClient());
-  const dbHealth = db.checkHealth();
   const storageEnv = inspectStorageEnvironment();
-  const executionEngine = getExecutionEngineStatus();
+  const [dbHealth, executionEngine, queueStats, pendingApprovalRows, wfRuns] = await Promise.all([
+    Promise.resolve(db.checkHealth()),
+    worker.getExecutionQueue().verifyConnection(),
+    Promise.resolve(db.getQueueStats(workspaceId)),
+    Promise.resolve(db.listApprovals(workspaceId, "pending")),
+    Promise.resolve(db.listWorkflowRuns(workspaceId, 50))
+  ]);
   const workerStatus = worker.getStatus();
-  const queueStats = db.getQueueStats(workspaceId);
-  const pendingApprovals = db.listApprovals(workspaceId, "pending").length;
-  const wfRuns = db.listWorkflowRuns(workspaceId, 50);
+  const pendingApprovals = pendingApprovalRows.length;
   const failedWorkflows = wfRuns.filter((r) => r.status === "failed").length;
   const channels = getChannelStatuses();
   return {
@@ -5151,12 +7120,100 @@ function buildAuthenticatedIntegrationHealth(db, worker, workspaceId) {
         id: "postgresql",
         name: "Cloud SQL PostgreSQL",
         configured: storageEnv.mode === "production_postgres",
-        state: storageEnv.mode === "production_postgres" ? "configured" : "disconnected",
-        details: storageEnv.warning || storageEnv.providerLabel
+        state: storageEnv.mode === "production_postgres" ? dbHealth.ok ? "connected" : "error" : "disconnected",
+        details: dbHealth.error || storageEnv.warning || storageEnv.providerLabel
+      },
+      {
+        id: "execution_queue",
+        name: "\u041E\u0447\u0435\u0440\u0435\u0434\u044C \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u044F (Cloud Tasks / Pub/Sub)",
+        configured: executionEngine.mode !== "local_in_process_worker",
+        state: executionEngine.state,
+        details: executionEngine.details
       }
     ],
     serverTime: (/* @__PURE__ */ new Date()).toISOString()
   };
+}
+function validateWorkspaceMutationPermissions(role, currentState, nextStateRaw) {
+  if (!nextStateRaw || typeof nextStateRaw !== "object") {
+    return {
+      allowed: false,
+      code: "INVALID_WORKSPACE_PAYLOAD",
+      section: "state",
+      reason: "\u041D\u0435\u043A\u043E\u0440\u0440\u0435\u043A\u0442\u043D\u043E\u0435 \u0442\u0435\u043B\u043E \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438."
+    };
+  }
+  const nextState = nextStateRaw;
+  if (nextState.ai && "approvals" in nextState.ai && canonicalHash(nextState.ai.approvals ?? []) !== canonicalHash(currentState.ai.approvals ?? [])) {
+    return {
+      allowed: false,
+      code: "APPROVAL_MUTATION_FORBIDDEN",
+      section: "ai.approvals",
+      reason: "\u041E\u0447\u0435\u0440\u0435\u0434\u044C \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u0439 \u0437\u0430\u0449\u0438\u0449\u0435\u043D\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u043D\u043E\u0439 \u043C\u0430\u0448\u0438\u043D\u043E\u0439 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0439. \u0418\u0441\u043F\u043E\u043B\u044C\u0437\u0443\u0439\u0442\u0435 /api/approvals \u0438 /api/approvals/:id/decide."
+    };
+  }
+  if (!hasCapability(role, "manage_integrations")) {
+    if (nextState.company && canonicalHash(nextState.company) !== canonicalHash(currentState.company)) {
+      return {
+        allowed: false,
+        code: "FORBIDDEN_SECTION_MUTATION",
+        section: "company",
+        reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u043E\u0444\u0438\u043B\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u0438.`
+      };
+    }
+    if (nextState.modules && canonicalHash(nextState.modules) !== canonicalHash(currentState.modules)) {
+      return {
+        allowed: false,
+        code: "FORBIDDEN_SECTION_MUTATION",
+        section: "modules",
+        reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u044B \u043C\u043E\u0434\u0443\u043B\u0435\u0439 \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u0438.`
+      };
+    }
+    if (nextState.edges && canonicalHash(nextState.edges) !== canonicalHash(currentState.edges)) {
+      return {
+        allowed: false,
+        code: "FORBIDDEN_SECTION_MUTATION",
+        section: "edges",
+        reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0441\u0432\u044F\u0437\u0435\u0439 \u043C\u0435\u0436\u0434\u0443 \u043C\u043E\u0434\u0443\u043B\u044F\u043C\u0438.`
+      };
+    }
+    if (nextState.ai?.permissions && canonicalHash(nextState.ai.permissions) !== canonicalHash(currentState.ai.permissions)) {
+      return {
+        allowed: false,
+        code: "FORBIDDEN_SECTION_MUTATION",
+        section: "ai.permissions",
+        reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u043C\u0430\u0442\u0440\u0438\u0446\u044B \u0440\u0430\u0437\u0440\u0435\u0448\u0435\u043D\u0438\u0439 AI.`
+      };
+    }
+  }
+  if (!hasCapability(role, "manage_automations") && nextState.ai?.workflowRules && canonicalHash(nextState.ai.workflowRules) !== canonicalHash(currentState.ai.workflowRules)) {
+    return {
+      allowed: false,
+      code: "FORBIDDEN_SECTION_MUTATION",
+      section: "ai.workflowRules",
+      reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u043F\u0440\u0430\u0432\u0438\u043B \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438.`
+    };
+  }
+  if (!hasCapability(role, "approve_actions") && nextState.ai?.communicationMode && nextState.ai.communicationMode !== currentState.ai.communicationMode) {
+    return {
+      allowed: false,
+      code: "FORBIDDEN_SECTION_MUTATION",
+      section: "ai.communicationMode",
+      reason: `\u0420\u043E\u043B\u044C ${role} \u043D\u0435 \u0438\u043C\u0435\u0435\u0442 \u043F\u0440\u0430\u0432 \u043D\u0430 \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0440\u0435\u0436\u0438\u043C\u0430 \u043A\u043E\u043C\u043C\u0443\u043D\u0438\u043A\u0430\u0446\u0438\u0439 Company AI.`
+    };
+  }
+  if (role === "employee" && nextState.employees && canonicalHash(nextState.employees) !== canonicalHash(currentState.employees)) {
+    return {
+      allowed: false,
+      code: "FORBIDDEN_SECTION_MUTATION",
+      section: "employees",
+      reason: "\u0421\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A \u043D\u0435 \u043C\u043E\u0436\u0435\u0442 \u0438\u0437\u043C\u0435\u043D\u044F\u0442\u044C \u0441\u043F\u0440\u0430\u0432\u043E\u0447\u043D\u0438\u043A \u0441\u043E\u0442\u0440\u0443\u0434\u043D\u0438\u043A\u043E\u0432 \u0438 \u043E\u0440\u0433\u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u0443."
+    };
+  }
+  if (nextState.ai?.permissions?.sensitive === "auto") {
+    nextState.ai.permissions.sensitive = "approval";
+  }
+  return { allowed: true, nextState };
 }
 function createApp(options) {
   const db = options?.db ?? new CompanyDatabase();
@@ -5170,7 +7227,7 @@ function createApp(options) {
   app.set("trust proxy", 1);
   app.use((req, res, next) => {
     const incoming = req.headers["x-request-id"];
-    const reqId = typeof incoming === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(incoming) ? incoming : crypto5.randomUUID();
+    const reqId = typeof incoming === "string" && /^[a-zA-Z0-9_-]{8,64}$/.test(incoming) ? incoming : crypto6.randomUUID();
     req.requestId = reqId;
     res.setHeader("X-Request-Id", reqId);
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -5199,10 +7256,11 @@ function createApp(options) {
   );
   app.use("/api", createRateLimiter(240, 6e4));
   app.use("/api/ai", createRateLimiter(30, 6e4));
-  app.get("/api/health", (_req, res) => {
+  app.get("/api/health", async (_req, res) => {
     const storageEnv = inspectStorageEnvironment();
     const engine = getExecutionEngineStatus();
-    const dbOk = db.checkHealth().ok;
+    const dbHealth = await db.checkHealth();
+    const dbOk = dbHealth.ok;
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
       status: dbOk ? "healthy" : "degraded",
@@ -5212,21 +7270,25 @@ function createApp(options) {
     });
   });
   app.get("/business-os-full-project.zip", (_req, res) => {
-    const zipPath = path2.resolve(__dirname, "public", "business-os-full-project.zip");
-    if (!fs2.existsSync(zipPath)) {
+    const zipPath = path3.resolve(__dirname, "public", "business-os-full-project.zip");
+    if (!fs3.existsSync(zipPath)) {
       res.status(404).json({ error: "\u0410\u0440\u0445\u0438\u0432 \u043F\u0440\u043E\u0435\u043A\u0442\u0430 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
       return;
     }
     res.download(zipPath, "business-os-full-project.zip");
   });
-  app.get("/api/auth/status", (_req, res) => {
+  app.get("/api/auth/status", async (_req, res) => {
+    const hasOwner = await db.countUsers() > 0;
+    const hasSetupToken = Boolean(process.env.OWNER_SETUP_TOKEN?.trim());
+    const prodMode = process.env.NODE_ENV === "production";
     res.json({
-      hasOwner: db.countUsers() > 0,
-      requiresSetupToken: Boolean(process.env.OWNER_SETUP_TOKEN?.trim())
+      hasOwner,
+      requiresSetupToken: hasSetupToken || prodMode,
+      setupBlockedMissingProdToken: prodMode && !hasSetupToken && !hasOwner
     });
   });
-  app.post("/api/auth/setup-owner", (req, res) => {
-    if (db.countUsers() > 0) {
+  app.post("/api/auth/setup-owner", async (req, res) => {
+    if (await db.countUsers() > 0) {
       res.status(403).json({
         error: "\u0412\u043B\u0430\u0434\u0435\u043B\u0435\u0446 \u0441\u0438\u0441\u0442\u0435\u043C\u044B \u0443\u0436\u0435 \u0441\u043E\u0437\u0434\u0430\u043D. \u041F\u043E\u0432\u0442\u043E\u0440\u043D\u0430\u044F \u0438\u043D\u0438\u0446\u0438\u0430\u043B\u0438\u0437\u0430\u0446\u0438\u044F \u0437\u0430\u0431\u043B\u043E\u043A\u0438\u0440\u043E\u0432\u0430\u043D\u0430.",
         code: "OWNER_ALREADY_EXISTS"
@@ -5237,7 +7299,10 @@ function createApp(options) {
       typeof req.body?.setupToken === "string" ? req.body.setupToken : void 0
     );
     if (!tokenCheck.allowed) {
-      res.status(403).json({ error: tokenCheck.reason, code: "SETUP_TOKEN_INVALID" });
+      res.status(403).json({
+        error: tokenCheck.reason,
+        code: tokenCheck.code ?? "SETUP_TOKEN_INVALID"
+      });
       return;
     }
     const email = safeString(req.body?.email, 160);
@@ -5249,16 +7314,14 @@ function createApp(options) {
       return;
     }
     try {
-      db.ensureWorkspace(DEFAULT_WORKSPACE_ID, companyName || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F", false);
-      const user = db.createUser({
+      const { user, token } = await db.claimFirstOwner({
         email,
         name,
         password,
-        role: "owner",
-        workspaceId: DEFAULT_WORKSPACE_ID
+        workspaceId: DEFAULT_WORKSPACE_ID,
+        companyName: companyName || "\u041E\u0441\u043D\u043E\u0432\u043D\u0430\u044F \u043A\u043E\u043C\u043F\u0430\u043D\u0438\u044F"
       });
-      const token = db.createSession(user.id);
-      db.appendAudit({
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: "user",
         actorId: user.email,
@@ -5276,6 +7339,13 @@ function createApp(options) {
       });
       res.status(201).json({ user, token });
     } catch (err) {
+      if (err instanceof OwnerExistsError) {
+        res.status(403).json({
+          error: err.message,
+          code: "OWNER_ALREADY_EXISTS"
+        });
+        return;
+      }
       res.status(409).json({
         error: err instanceof Error ? err.message : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0437\u0434\u0430\u0442\u044C \u0432\u043B\u0430\u0434\u0435\u043B\u044C\u0446\u0430."
       });
@@ -5287,7 +7357,7 @@ function createApp(options) {
       code: "REGISTRATION_DISABLED"
     });
   });
-  app.post("/api/auth/login", (req, res) => {
+  app.post("/api/auth/login", async (req, res) => {
     const email = safeString(req.body?.email, 160).toLowerCase();
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     const ip = req.ip || req.socket.remoteAddress || "unknown";
@@ -5300,15 +7370,15 @@ function createApp(options) {
       });
       return;
     }
-    const user = db.authenticateUser(email, password);
+    const user = await db.authenticateUser(email, password);
     if (!user) {
       loginLimiter.recordFailure(limiterKey);
       res.status(401).json({ error: "\u041D\u0435\u0432\u0435\u0440\u043D\u044B\u0439 email \u0438\u043B\u0438 \u043F\u0430\u0440\u043E\u043B\u044C.", code: "INVALID_CREDENTIALS" });
       return;
     }
     loginLimiter.reset(limiterKey);
-    const token = db.createSession(user.id);
-    db.appendAudit({
+    const token = await db.createSession(user.id);
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: "user",
       actorId: user.email,
@@ -5326,7 +7396,7 @@ function createApp(options) {
     });
     res.json({ user, token });
   });
-  app.post("/api/auth/accept-invite", (req, res) => {
+  app.post("/api/auth/accept-invite", async (req, res) => {
     const inviteToken = safeString(req.body?.inviteToken, 200);
     const name = safeString(req.body?.name, 120);
     const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -5335,9 +7405,9 @@ function createApp(options) {
       return;
     }
     try {
-      const user = db.acceptInvitation({ inviteToken, name, password });
-      const token = db.createSession(user.id);
-      db.appendAudit({
+      const user = await db.acceptInvitation({ inviteToken, name, password });
+      const token = await db.createSession(user.id);
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: "user",
         actorId: user.email,
@@ -5358,10 +7428,16 @@ function createApp(options) {
       res.status(400).json({ error: err instanceof Error ? err.message : "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043F\u0440\u0438\u043D\u044F\u0442\u044C \u043F\u0440\u0438\u0433\u043B\u0430\u0448\u0435\u043D\u0438\u0435." });
     }
   });
-  app.post("/api/webhooks/:channel", async (req, res) => {
+  const webhookRateLimiter = createRateLimiter(120, 6e4);
+  const handleInboundWebhook = async (req, res) => {
     const channel = safeString(req.params.channel, 30);
     if (!["telegram", "whatsapp", "crm_webhook"].includes(channel)) {
       res.status(404).json({ error: "\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u043A\u0430\u043D\u0430\u043B webhook." });
+      return;
+    }
+    const explicitWorkspaceId = req.params.workspaceId ? safeString(req.params.workspaceId, 80) : void 0;
+    if (explicitWorkspaceId && !await db.workspaceExists(explicitWorkspaceId)) {
+      res.status(404).json({ error: "\u0423\u043A\u0430\u0437\u0430\u043D\u043D\u0430\u044F \u0440\u0430\u0431\u043E\u0447\u0430\u044F \u043E\u0431\u043B\u0430\u0441\u0442\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430.", code: "UNKNOWN_WORKSPACE" });
       return;
     }
     const rawBody = req.rawBody ?? Buffer.alloc(0);
@@ -5386,38 +7462,78 @@ function createApp(options) {
       if (parsed) messages.push(parsed);
     }
     let updatedStatuses = 0;
+    let quarantinedCount = 0;
     for (const st of statusUpdates) {
-      if (db.updateDeliveryStatusByExternalId(st.externalMessageId, st.status, st.error ?? null)) {
+      const statusResult = await db.updateDeliveryStatusByExternalId({
+        workspaceId: explicitWorkspaceId,
+        channel,
+        externalMessageId: st.externalMessageId,
+        status: st.status,
+        error: st.error ?? null
+      });
+      if (statusResult.updated) {
         updatedStatuses += 1;
+      } else if (statusResult.reason === "ambiguous_workspace") {
+        quarantinedCount += 1;
+        await db.quarantineWebhookMessage({
+          channel,
+          externalMessageId: `status:${st.externalMessageId}`,
+          senderExternalId: st.externalMessageId,
+          reason: "ambiguous_delivery_status_workspace",
+          payload: {
+            externalMessageId: st.externalMessageId,
+            status: st.status,
+            error: st.error ?? null
+          }
+        });
       }
     }
     const enqueuedEvents = [];
     let deduplicatedCount = 0;
     for (const msg of messages) {
-      const binding = db.findClientByChannelExternalId(channel, msg.senderExternalId);
-      const targetWsId = binding?.workspaceId ?? DEFAULT_WORKSPACE_ID;
-      const targetClientId = binding?.clientId ?? msg.clientId ?? null;
-      const isNew = db.registerWebhookMessage(msg.externalMessageId, channel, targetWsId);
+      const target = await db.resolveWebhookTarget({
+        channel,
+        senderExternalId: msg.senderExternalId,
+        explicitWorkspaceId,
+        payloadClientId: msg.clientId
+      });
+      if (!target.resolved) {
+        quarantinedCount += 1;
+        await db.quarantineWebhookMessage({
+          channel,
+          externalMessageId: msg.externalMessageId,
+          senderExternalId: msg.senderExternalId,
+          reason: target.reason,
+          payload: {
+            senderName: msg.senderName ?? null,
+            clientId: msg.clientId ?? null,
+            explicitWorkspaceId: explicitWorkspaceId ?? null,
+            textPreview: msg.text.slice(0, 240)
+          }
+        });
+        continue;
+      }
+      const isNew = await db.registerWebhookMessage(msg.externalMessageId, channel, target.workspaceId);
       if (!isNew) {
         deduplicatedCount += 1;
         continue;
       }
       const cls = classifyTextDeterministic(msg.text);
-      const enq = db.enqueueEvent({
-        workspaceId: targetWsId,
-        idempotencyKey: `webhook:${channel}:${msg.externalMessageId}`,
+      const enq = await db.enqueueEvent({
+        workspaceId: target.workspaceId,
+        idempotencyKey: `webhook:${target.workspaceId}:${channel}:${msg.externalMessageId}`,
         type: cls.shouldEscalate ? "customer_complaint" : "new_message",
         severity: cls.shouldEscalate ? "critical" : cls.urgency === "high" ? "warning" : "info",
         title: `\u0412\u0445\u043E\u0434\u044F\u0449\u0435\u0435 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 (${channel})${msg.senderName ? ` \u043E\u0442 ${msg.senderName}` : ""}`,
         description: msg.text,
         moduleId: "clients",
-        entityId: targetClientId,
+        entityId: target.clientId,
         payload: {
           channel,
           externalMessageId: msg.externalMessageId,
           senderExternalId: msg.senderExternalId,
           senderName: msg.senderName ?? null,
-          matchedBinding: Boolean(binding),
+          matchedBinding: target.matchedBinding,
           classification: cls
         }
       });
@@ -5428,25 +7544,54 @@ function createApp(options) {
       receivedMessages: messages.length,
       enqueuedEvents,
       deduplicatedCount,
+      quarantinedCount,
       updatedStatuses
     });
+  };
+  app.post("/api/webhooks/:channel", webhookRateLimiter, handleInboundWebhook);
+  app.post("/api/webhooks/:channel/:workspaceId", webhookRateLimiter, handleInboundWebhook);
+  app.post("/api/worker/push", async (req, res) => {
+    const rawBody = req.rawBody ?? Buffer.alloc(0);
+    const sigHeader = req.headers["x-worker-push-signature"];
+    const sig = verifyWorkerPushSignature(rawBody, sigHeader);
+    if (!sig.valid) {
+      res.status(401).json({ error: sig.reason, code: "INVALID_WORKER_SIGNATURE" });
+      return;
+    }
+    const eventId = safeString(req.body?.eventId, 120);
+    if (!eventId) {
+      res.status(400).json({ error: "\u041E\u0442\u0441\u0443\u0442\u0441\u0442\u0432\u0443\u0435\u0442 eventId \u0432 \u0442\u0435\u043B\u0435 \u0437\u0430\u0434\u0430\u0447\u0438 \u0432\u043E\u0440\u043A\u0435\u0440\u0430." });
+      return;
+    }
+    const evt = db.getEventById ? await db.getEventById(eventId) : null;
+    if (!evt) {
+      res.status(404).json({ error: `\u0421\u043E\u0431\u044B\u0442\u0438\u0435 "${eventId}" \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E.` });
+      return;
+    }
+    if (evt.status === "completed") {
+      res.json({ ok: true, skipped: true, status: evt.status });
+      return;
+    }
+    await worker.processEvent(evt);
+    const updated = db.getEventById ? await db.getEventById(eventId) : null;
+    res.json({ ok: true, eventId: evt.id, status: updated?.status ?? "processed" });
   });
-  app.get("/api/auth/me", auth, (req, res) => {
+  app.get("/api/auth/me", auth, rejectIdentitySpoofing, (req, res) => {
     res.json({ authenticated: true, user: getVerifiedUser(req) });
   });
-  app.post("/api/auth/logout", auth, (req, res) => {
-    if (req.authToken) db.deleteSession(req.authToken);
+  app.post("/api/auth/logout", auth, rejectIdentitySpoofing, async (req, res) => {
+    if (req.authToken) await db.deleteSession(req.authToken);
     res.json({ ok: true });
   });
-  app.get("/api/integrations/health", auth, (req, res) => {
+  app.get("/api/integrations/health", auth, rejectIdentitySpoofing, async (req, res) => {
     const user = getVerifiedUser(req);
-    res.json(buildAuthenticatedIntegrationHealth(db, worker, user.workspaceId));
+    res.json(await buildAuthenticatedIntegrationHealth(db, worker, user.workspaceId));
   });
-  app.get("/api/users", auth, requireCapability("manage_users"), (req, res) => {
+  app.get("/api/users", auth, rejectIdentitySpoofing, requireCapability("manage_users"), async (req, res) => {
     const user = getVerifiedUser(req);
-    res.json({ users: db.listUsersByWorkspace(user.workspaceId) });
+    res.json({ users: await db.listUsersByWorkspace(user.workspaceId) });
   });
-  app.patch("/api/users/:id/role", auth, requireCapability("manage_users"), (req, res) => {
+  app.patch("/api/users/:id/role", auth, rejectIdentitySpoofing, requireCapability("manage_users"), async (req, res) => {
     const actor = getVerifiedUser(req);
     const targetId = safeString(req.params.id, 80);
     const nextRole = safeString(req.body?.role, 30);
@@ -5454,7 +7599,7 @@ function createApp(options) {
       res.status(400).json({ error: "\u0414\u043E\u043F\u0443\u0441\u0442\u0438\u043C\u044B\u0435 \u0440\u043E\u043B\u0438 \u0434\u043B\u044F \u043D\u0430\u0437\u043D\u0430\u0447\u0435\u043D\u0438\u044F: admin, manager, employee." });
       return;
     }
-    const wsUsers = db.listUsersByWorkspace(actor.workspaceId);
+    const wsUsers = await db.listUsersByWorkspace(actor.workspaceId);
     const target = wsUsers.find((u) => u.id === targetId);
     if (!target) {
       res.status(404).json({ error: "\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0432 \u0432\u0430\u0448\u0435\u0439 \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438." });
@@ -5468,8 +7613,8 @@ function createApp(options) {
       res.status(403).json({ error: "\u0422\u043E\u043B\u044C\u043A\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u0435\u0446 \u043C\u043E\u0436\u0435\u0442 \u043D\u0430\u0437\u043D\u0430\u0447\u0430\u0442\u044C \u0438\u043B\u0438 \u0438\u0437\u043C\u0435\u043D\u044F\u0442\u044C \u0440\u043E\u043B\u044C \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u0430." });
       return;
     }
-    const updated = db.updateUserRole(targetId, actor.workspaceId, nextRole);
-    db.appendAudit({
+    const updated = await db.updateUserRole(targetId, actor.workspaceId, nextRole);
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: "user",
       actorId: actor.email,
@@ -5487,16 +7632,16 @@ function createApp(options) {
     });
     res.json({ user: updated });
   });
-  app.post("/api/users/:id/revoke-sessions", auth, requireCapability("manage_users"), (req, res) => {
+  app.post("/api/users/:id/revoke-sessions", auth, rejectIdentitySpoofing, requireCapability("manage_users"), async (req, res) => {
     const actor = getVerifiedUser(req);
     const targetId = safeString(req.params.id, 80);
-    const target = db.listUsersByWorkspace(actor.workspaceId).find((u) => u.id === targetId);
+    const target = (await db.listUsersByWorkspace(actor.workspaceId)).find((u) => u.id === targetId);
     if (!target) {
       res.status(404).json({ error: "\u041F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0432 \u0432\u0430\u0448\u0435\u0439 \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438." });
       return;
     }
-    const revokedCount = db.revokeUserSessions(targetId);
-    db.appendAudit({
+    const revokedCount = await db.revokeUserSessions(targetId);
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: "user",
       actorId: actor.email,
@@ -5514,11 +7659,11 @@ function createApp(options) {
     });
     res.json({ ok: true, revokedCount });
   });
-  app.get("/api/invitations", auth, requireCapability("manage_users"), (req, res) => {
+  app.get("/api/invitations", auth, rejectIdentitySpoofing, requireCapability("manage_users"), async (req, res) => {
     const actor = getVerifiedUser(req);
-    res.json({ invitations: db.listInvitations(actor.workspaceId) });
+    res.json({ invitations: await db.listInvitations(actor.workspaceId) });
   });
-  app.post("/api/invitations", auth, requireCapability("manage_users"), (req, res) => {
+  app.post("/api/invitations", auth, rejectIdentitySpoofing, requireCapability("manage_users"), async (req, res) => {
     const actor = getVerifiedUser(req);
     const email = safeString(req.body?.email, 160).toLowerCase();
     const role = safeString(req.body?.role, 30);
@@ -5530,13 +7675,13 @@ function createApp(options) {
       res.status(403).json({ error: "\u041F\u0440\u0438\u0433\u043B\u0430\u0448\u0430\u0442\u044C \u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440\u043E\u0432 \u043C\u043E\u0436\u0435\u0442 \u0442\u043E\u043B\u044C\u043A\u043E \u0432\u043B\u0430\u0434\u0435\u043B\u0435\u0446." });
       return;
     }
-    const { inviteToken, record } = db.createInvitation({
+    const { inviteToken, record } = await db.createInvitation({
       workspaceId: actor.workspaceId,
       email,
       role,
       createdBy: actor.email
     });
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: "user",
       actorId: actor.email,
@@ -5565,11 +7710,11 @@ function createApp(options) {
       }
     });
   });
-  app.get("/api/channels/bindings", auth, requireCapability("read_data"), (req, res) => {
+  app.get("/api/channels/bindings", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
-    res.json({ bindings: db.listChannelBindings(user.workspaceId) });
+    res.json({ bindings: await db.listChannelBindings(user.workspaceId) });
   });
-  app.post("/api/channels/bindings", auth, requireCapability("manage_channels"), (req, res) => {
+  app.post("/api/channels/bindings", auth, rejectIdentitySpoofing, requireCapability("manage_channels"), async (req, res) => {
     const user = getVerifiedUser(req);
     const channel = safeString(req.body?.channel, 30);
     const externalId = safeString(req.body?.externalId, 120);
@@ -5578,78 +7723,262 @@ function createApp(options) {
       res.status(400).json({ error: "\u041E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B channel, externalId \u0438 clientId." });
       return;
     }
-    db.bindChannelClient(user.workspaceId, channel, externalId, clientId);
-    res.status(201).json({ ok: true, bindings: db.listChannelBindings(user.workspaceId) });
+    await db.bindChannelClient(user.workspaceId, channel, externalId, clientId);
+    res.status(201).json({ ok: true, bindings: await db.listChannelBindings(user.workspaceId) });
   });
-  app.get("/api/channels/deliveries", auth, requireCapability("read_data"), (req, res) => {
+  app.get("/api/channels/quarantine", auth, rejectIdentitySpoofing, requireCapability("manage_channels"), async (req, res) => {
     const user = getVerifiedUser(req);
-    res.json({ deliveries: db.listMessageDeliveries(user.workspaceId, 60) });
+    const items = (await db.listWebhookQuarantine(100)).filter((item) => {
+      const explicitWs = item.payload?.explicitWorkspaceId;
+      return !explicitWs || explicitWs === user.workspaceId;
+    });
+    res.json({ quarantine: items });
   });
-  app.post("/api/channels/verify-smtp", auth, requireCapability("manage_channels"), async (_req, res) => {
+  app.get("/api/channels/deliveries", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    res.json({ deliveries: await db.listMessageDeliveries(user.workspaceId, 60) });
+  });
+  app.post("/api/channels/verify-smtp", auth, rejectIdentitySpoofing, requireCapability("manage_channels"), async (_req, res) => {
     const result = await verifySmtpConnection();
     res.status(result.ok ? 200 : 503).json(result);
   });
-  app.get("/api/workspace", auth, requireCapability("read_data"), (req, res) => {
+  app.post("/api/channels/verify", auth, rejectIdentitySpoofing, requireCapability("manage_channels"), async (req, res) => {
+    const rawChannel = safeString(req.body?.channel, 30);
+    const channel = ["email", "telegram", "whatsapp", "crm_webhook"].includes(rawChannel) ? rawChannel : void 0;
+    const verification = await verifyChannelConnections(channel);
+    res.json(verification);
+  });
+  app.get("/api/workspace", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
     try {
-      res.json(db.getWorkspace(user.workspaceId));
+      res.json(await db.getWorkspace(user.workspaceId));
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0437\u0430\u0433\u0440\u0443\u0437\u043A\u0438 \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438." });
     }
   });
-  app.put("/api/workspace", auth, requireCapability("write_records"), (req, res) => {
+  app.put("/api/workspace", auth, rejectIdentitySpoofing, requireCapability("write_records"), async (req, res) => {
     const user = getVerifiedUser(req);
     try {
-      const state = req.body?.state;
+      const current = await db.getWorkspace(user.workspaceId);
+      const check = validateWorkspaceMutationPermissions(user.role, current.state, req.body?.state);
+      if (!check.allowed) {
+        await db.appendAudit({
+          workspaceId: user.workspaceId,
+          actorType: "user",
+          actorId: user.email,
+          initiatingEvent: "workspace_put_denied",
+          targetModule: check.section,
+          targetEntityId: null,
+          operation: "put_workspace_denied",
+          permissionLevel: "sensitive",
+          permissionDecision: "denied",
+          approvalId: null,
+          payloadHash: canonicalHash({ role: user.role, section: check.section, code: check.code }),
+          status: "denied",
+          resultSummary: `\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E \u0438\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0441\u0435\u043A\u0446\u0438\u0438 ${check.section} \u0440\u043E\u043B\u044C\u044E ${user.role}: ${check.code}.`,
+          errorMessage: check.reason
+        });
+        res.status(403).json({
+          error: check.reason,
+          code: check.code,
+          section: check.section
+        });
+        return;
+      }
       const expectedVersion = typeof req.body?.expectedVersion === "number" ? req.body.expectedVersion : void 0;
-      const saved = db.saveWorkspace(state, expectedVersion, user.workspaceId);
+      const saved = await db.saveWorkspace(check.nextState, expectedVersion, user.workspaceId);
       res.json(saved);
     } catch (err) {
       if (err instanceof ConflictError) {
         res.status(409).json({
           error: err.message,
           currentVersion: err.currentVersion,
-          latest: db.getWorkspace(user.workspaceId)
+          latest: await db.getWorkspace(user.workspaceId)
         });
         return;
       }
       res.status(400).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0441\u043E\u0445\u0440\u0430\u043D\u0435\u043D\u0438\u044F \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438." });
     }
   });
-  app.get("/api/workspace/backups", auth, requireCapability("read_data"), (req, res) => {
-    const user = getVerifiedUser(req);
-    res.json({ backups: db.listBackups(user.workspaceId) });
-  });
-  app.post("/api/workspace/backups", auth, requireCapability("import_reset"), (req, res) => {
-    const user = getVerifiedUser(req);
-    const reason = safeString(req.body?.reason, 160) || "\u0420\u0443\u0447\u043D\u0430\u044F \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F";
-    res.status(201).json(db.createBackup(reason, user.workspaceId));
-  });
-  app.post("/api/workspace/import", auth, requireCapability("import_reset"), (req, res) => {
+  app.put("/api/workspace/system-config", auth, rejectIdentitySpoofing, requireCapability("manage_integrations"), async (req, res) => {
     const user = getVerifiedUser(req);
     try {
-      const saved = db.importWorkspaceWithBackup(req.body?.state, user.email, user.workspaceId);
+      const current = await db.getWorkspace(user.workspaceId);
+      const next = {
+        ...current.state,
+        company: req.body?.company ? req.body.company : current.state.company,
+        modules: Array.isArray(req.body?.modules) ? req.body.modules : current.state.modules,
+        edges: Array.isArray(req.body?.edges) ? req.body.edges : current.state.edges,
+        ai: {
+          ...current.state.ai,
+          permissions: req.body?.permissions ? { ...current.state.ai.permissions, ...req.body.permissions, sensitive: "approval" } : current.state.ai.permissions
+        },
+        lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const expectedVersion = typeof req.body?.expectedVersion === "number" ? req.body.expectedVersion : current.version;
+      const saved = await db.saveWorkspace(next, expectedVersion, user.workspaceId);
+      await db.appendAudit({
+        workspaceId: user.workspaceId,
+        actorType: "user",
+        actorId: user.email,
+        initiatingEvent: "system_config_update",
+        targetModule: "company",
+        targetEntityId: null,
+        operation: "update_system_config",
+        permissionLevel: "sensitive",
+        permissionDecision: "approved",
+        approvalId: null,
+        payloadHash: canonicalHash({
+          company: Boolean(req.body?.company),
+          modules: Boolean(req.body?.modules),
+          edges: Boolean(req.body?.edges),
+          permissions: Boolean(req.body?.permissions)
+        }),
+        status: "ok",
+        resultSummary: `\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0430 \u0441\u0438\u0441\u0442\u0435\u043C\u043D\u0430\u044F \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u044F \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u043C ${user.email} (${user.role}).`,
+        errorMessage: null
+      });
+      res.json(saved);
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId)
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F \u043A\u043E\u043D\u0444\u0438\u0433\u0443\u0440\u0430\u0446\u0438\u0438 \u0441\u0438\u0441\u0442\u0435\u043C\u044B." });
+    }
+  });
+  app.put("/api/workspace/automations", auth, rejectIdentitySpoofing, requireCapability("manage_automations"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    try {
+      const current = await db.getWorkspace(user.workspaceId);
+      const next = {
+        ...current.state,
+        ai: {
+          ...current.state.ai,
+          workflowRules: Array.isArray(req.body?.workflowRules) ? req.body.workflowRules : current.state.ai.workflowRules,
+          communicationMode: req.body?.communicationMode ?? current.state.ai.communicationMode
+        },
+        lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const expectedVersion = typeof req.body?.expectedVersion === "number" ? req.body.expectedVersion : current.version;
+      const saved = await db.saveWorkspace(next, expectedVersion, user.workspaceId);
+      await db.appendAudit({
+        workspaceId: user.workspaceId,
+        actorType: "user",
+        actorId: user.email,
+        initiatingEvent: "automations_update",
+        targetModule: "ai",
+        targetEntityId: null,
+        operation: "update_automations",
+        permissionLevel: "workflow",
+        permissionDecision: "approved",
+        approvalId: null,
+        payloadHash: canonicalHash({ rulesCount: saved.state.ai.workflowRules.length, mode: saved.state.ai.communicationMode }),
+        status: "ok",
+        resultSummary: `\u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u044B \u043F\u0440\u0430\u0432\u0438\u043B\u0430 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438 (${user.email}).`,
+        errorMessage: null
+      });
+      res.json(saved);
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId)
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F \u043F\u0440\u0430\u0432\u0438\u043B \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0437\u0430\u0446\u0438\u0438." });
+    }
+  });
+  app.patch("/api/workspace/records", auth, rejectIdentitySpoofing, requireCapability("write_records"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    const patch = req.body?.patch;
+    if (!patch || typeof patch !== "object") {
+      res.status(400).json({ error: "\u041E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u0435\u043D \u043E\u0431\u044A\u0435\u043A\u0442 patch \u0441 \u043E\u043F\u0435\u0440\u0430\u0446\u0438\u043E\u043D\u043D\u044B\u043C\u0438 \u043A\u043E\u043B\u043B\u0435\u043A\u0446\u0438\u044F\u043C\u0438." });
+      return;
+    }
+    const allowedKeys = /* @__PURE__ */ new Set([
+      "deals",
+      "clients",
+      "marketingChannels",
+      "products",
+      "orders",
+      "productionJobs",
+      "transactions",
+      "tasks",
+      "documents",
+      "customItems",
+      "auditLog"
+    ]);
+    for (const key of Object.keys(patch)) {
+      if (!allowedKeys.has(key)) {
+        res.status(403).json({
+          error: `\u0418\u0437\u043C\u0435\u043D\u0435\u043D\u0438\u0435 \u0441\u0435\u043A\u0446\u0438\u0438 "${key}" \u0447\u0435\u0440\u0435\u0437 PATCH /api/workspace/records \u0437\u0430\u043F\u0440\u0435\u0449\u0435\u043D\u043E.`,
+          code: "FORBIDDEN_SECTION_MUTATION"
+        });
+        return;
+      }
+    }
+    try {
+      const current = await db.getWorkspace(user.workspaceId);
+      const next = {
+        ...current.state,
+        ...patch,
+        lastUpdatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      const expectedVersion = typeof req.body?.expectedVersion === "number" ? req.body.expectedVersion : current.version;
+      res.json(await db.saveWorkspace(next, expectedVersion, user.workspaceId));
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId)
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u043E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F \u0437\u0430\u043F\u0438\u0441\u0435\u0439." });
+    }
+  });
+  app.get("/api/workspace/backups", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    res.json({ backups: await db.listBackups(user.workspaceId) });
+  });
+  app.post("/api/workspace/backups", auth, rejectIdentitySpoofing, requireCapability("import_reset"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    const reason = safeString(req.body?.reason, 160) || "\u0420\u0443\u0447\u043D\u0430\u044F \u0440\u0435\u0437\u0435\u0440\u0432\u043D\u0430\u044F \u043A\u043E\u043F\u0438\u044F";
+    res.status(201).json(await db.createBackup(reason, user.workspaceId));
+  });
+  app.post("/api/workspace/import", auth, rejectIdentitySpoofing, requireCapability("import_reset"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    try {
+      const saved = await db.importWorkspaceWithBackup(req.body?.state, user.email, user.workspaceId);
       res.json(saved);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0438\u043C\u043F\u043E\u0440\u0442\u0430 \u0440\u0430\u0431\u043E\u0447\u0435\u0439 \u043E\u0431\u043B\u0430\u0441\u0442\u0438." });
     }
   });
-  app.post("/api/workspace/reset", auth, requireCapability("import_reset"), (req, res) => {
+  app.post("/api/workspace/reset", auth, rejectIdentitySpoofing, requireCapability("import_reset"), async (req, res) => {
     const user = getVerifiedUser(req);
     try {
-      const saved = db.resetWorkspaceWithBackup(user.email, user.workspaceId);
+      const saved = await db.resetWorkspaceWithBackup(user.email, user.workspaceId);
       res.json(saved);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : "\u041E\u0448\u0438\u0431\u043A\u0430 \u0441\u0431\u0440\u043E\u0441\u0430 \u0434\u0430\u043D\u043D\u044B\u0445." });
     }
   });
-  app.get("/api/memory", auth, requireCapability("read_data"), (req, res) => {
+  app.get("/api/memory", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
     const kind = safeString(req.query.kind, 32);
     const query = safeString(req.query.query, 160);
     const moduleId = safeString(req.query.moduleId, 60);
     res.json({
-      records: db.listMemory({
+      records: await db.listMemory({
         workspaceId: user.workspaceId,
         kind: kind || void 0,
         query: query || void 0,
@@ -5658,7 +7987,7 @@ function createApp(options) {
       })
     });
   });
-  app.post("/api/memory", auth, requireCapability("manage_memory"), (req, res) => {
+  app.post("/api/memory", auth, rejectIdentitySpoofing, requireCapability("manage_memory"), async (req, res) => {
     const user = getVerifiedUser(req);
     const title = safeString(req.body?.title, 180);
     const content = safeString(req.body?.content, 3e3);
@@ -5668,7 +7997,7 @@ function createApp(options) {
     }
     const kind = ["knowledge", "operational", "conversation"].includes(safeString(req.body?.kind, 30)) ? safeString(req.body?.kind, 30) : "knowledge";
     const verification = ["confirmed", "inferred", "recommendation"].includes(safeString(req.body?.verification, 30)) ? safeString(req.body?.verification, 30) : "confirmed";
-    const rec = db.createMemory({
+    const rec = await db.createMemory({
       workspaceId: user.workspaceId,
       kind,
       category: safeString(req.body?.category, 80) || "\u0411\u0430\u0437\u0430 \u0437\u043D\u0430\u043D\u0438\u0439",
@@ -5679,7 +8008,7 @@ function createApp(options) {
       moduleId: safeString(req.body?.moduleId, 60) || null,
       entityId: safeString(req.body?.entityId, 80) || null
     });
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: "user",
       actorId: user.email,
@@ -5697,10 +8026,10 @@ function createApp(options) {
     });
     res.status(201).json({ record: rec });
   });
-  app.patch("/api/memory/:id", auth, requireCapability("manage_memory"), (req, res) => {
+  app.patch("/api/memory/:id", auth, rejectIdentitySpoofing, requireCapability("manage_memory"), async (req, res) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
-    const updated = db.updateMemory(
+    const updated = await db.updateMemory(
       id,
       {
         title: typeof req.body?.title === "string" ? req.body.title : void 0,
@@ -5716,25 +8045,30 @@ function createApp(options) {
     }
     res.json({ record: updated });
   });
-  app.delete("/api/memory/:id", auth, requireCapability("manage_memory"), (req, res) => {
+  app.delete("/api/memory/:id", auth, rejectIdentitySpoofing, requireCapability("manage_memory"), async (req, res) => {
     const user = getVerifiedUser(req);
-    const deleted = db.deleteMemory(safeString(req.params.id, 80), user.workspaceId);
+    const deleted = await db.deleteMemory(safeString(req.params.id, 80), user.workspaceId);
     if (!deleted) {
       res.status(404).json({ error: "\u0417\u0430\u043F\u0438\u0441\u044C \u043F\u0430\u043C\u044F\u0442\u0438 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u0430." });
       return;
     }
     res.json({ ok: true });
   });
-  app.get("/api/events", auth, requireCapability("read_data"), (req, res) => {
+  app.get("/api/events", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
+    const [events, stats, executionEngine] = await Promise.all([
+      Promise.resolve(db.listEvents(user.workspaceId, 60)),
+      Promise.resolve(db.getQueueStats(user.workspaceId)),
+      worker.getExecutionQueue().verifyConnection()
+    ]);
     res.json({
-      events: db.listEvents(user.workspaceId, 60),
-      stats: db.getQueueStats(user.workspaceId),
+      events,
+      stats,
       worker: worker.getStatus(),
-      executionEngine: getExecutionEngineStatus()
+      executionEngine
     });
   });
-  app.post("/api/events", auth, requireCapability("manage_automations"), async (req, res) => {
+  app.post("/api/events", auth, rejectIdentitySpoofing, requireCapability("manage_automations"), async (req, res) => {
     const user = getVerifiedUser(req);
     const type = safeString(req.body?.type, 60);
     const title = safeString(req.body?.title, 200);
@@ -5742,7 +8076,7 @@ function createApp(options) {
       res.status(400).json({ error: "\u041E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B type \u0438 title \u0441\u043E\u0431\u044B\u0442\u0438\u044F." });
       return;
     }
-    const enqueued = db.enqueueEvent({
+    const enqueued = await db.enqueueEvent({
       workspaceId: user.workspaceId,
       idempotencyKey: safeString(req.body?.idempotencyKey, 160) || void 0,
       type,
@@ -5759,23 +8093,60 @@ function createApp(options) {
     }
     res.status(enqueued.deduplicated ? 200 : 201).json(enqueued);
   });
-  app.post("/api/events/scan", auth, requireCapability("manage_automations"), async (req, res) => {
+  app.post("/api/events/scan", auth, rejectIdentitySpoofing, requireCapability("manage_automations"), async (req, res) => {
     const user = getVerifiedUser(req);
-    const scan = worker.runScheduledScan(user.workspaceId);
+    const scan = await worker.runScheduledScan(user.workspaceId);
     const processed = await worker.tick(20);
-    res.json({ ...scan, processed, stats: db.getQueueStats(user.workspaceId) });
+    res.json({ ...scan, processed, stats: await db.getQueueStats(user.workspaceId) });
   });
-  app.get("/api/workflows/runs", auth, requireCapability("read_data"), (req, res) => {
+  app.post("/api/events/scan-all", auth, rejectIdentitySpoofing, requireCapability("manage_integrations"), async (_req, res) => {
+    const summary = await worker.runScheduledScanAll();
+    const processed = await worker.tick(30);
+    res.json({ ...summary, processed });
+  });
+  app.get("/api/workflows/runs", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
-    res.json({ runs: db.listWorkflowRuns(user.workspaceId, 60) });
+    res.json({ runs: await db.listWorkflowRuns(user.workspaceId, 60) });
   });
-  app.get("/api/approvals", auth, requireCapability("read_data"), (req, res) => {
+  app.get("/api/approvals", auth, rejectIdentitySpoofing, requireCapability("read_data"), async (req, res) => {
     const user = getVerifiedUser(req);
     const status = safeString(req.query.status, 40) || void 0;
-    const rows = db.listApprovals(user.workspaceId, status);
+    const rows = await db.listApprovals(user.workspaceId, status);
     res.json({ approvals: rows.map(toFrontendApproval), rawApprovals: rows });
   });
-  app.post("/api/approvals/:id/decide", auth, requireCapability("approve_actions"), async (req, res) => {
+  app.post("/api/approvals", auth, rejectIdentitySpoofing, requireCapability("run_ai_chat"), async (req, res) => {
+    const user = getVerifiedUser(req);
+    const title = safeString(req.body?.title, 200);
+    const actionType = safeString(req.body?.actionType, 60);
+    const moduleId = safeString(req.body?.moduleId, 60) || "company";
+    if (!title || !actionType) {
+      res.status(400).json({ error: "\u041E\u0431\u044F\u0437\u0430\u0442\u0435\u043B\u044C\u043D\u044B title \u0438 actionType." });
+      return;
+    }
+    const sourceRaw = safeString(req.body?.source, 30);
+    const source = ["chat", "workflow", "communication", "tool"].includes(sourceRaw) ? sourceRaw : "chat";
+    const permRaw = safeString(req.body?.permissionLevel, 30);
+    const permissionLevel = ["read", "analyze", "draft", "write", "workflow", "external_message", "sensitive"].includes(permRaw) ? permRaw : "write";
+    const payload = req.body?.payload && typeof req.body.payload === "object" ? req.body.payload : {};
+    const created = await db.createApproval({
+      workspaceId: user.workspaceId,
+      source,
+      trigger: safeString(req.body?.trigger, 160) || `user:${user.email}`,
+      actionType,
+      permissionLevel,
+      title,
+      description: safeString(req.body?.description, 1e3) || title,
+      reasoning: safeString(req.body?.reasoning, 1e3) || "\u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043E \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u043C \u0432 Company AI.",
+      moduleId,
+      targetEntityId: safeString(req.body?.targetEntityId, 80) || null,
+      payload
+    });
+    res.status(201).json({
+      approval: toFrontendApproval(created),
+      rawApproval: created
+    });
+  });
+  app.post("/api/approvals/:id/decide", auth, rejectIdentitySpoofing, requireCapability("approve_actions"), async (req, res) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
     const decision = safeString(req.body?.decision, 20);
@@ -5783,7 +8154,7 @@ function createApp(options) {
       res.status(400).json({ error: "decision \u0434\u043E\u043B\u0436\u0435\u043D \u0431\u044B\u0442\u044C approve \u0438\u043B\u0438 reject." });
       return;
     }
-    const apr = db.getApproval(id, user.workspaceId);
+    const apr = await db.getApproval(id, user.workspaceId);
     if (!apr) {
       res.status(404).json({ error: "\u0417\u0430\u043F\u0440\u043E\u0441 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D." });
       return;
@@ -5795,7 +8166,7 @@ function createApp(options) {
       return;
     }
     if (new Date(apr.expiresAt).getTime() < Date.now()) {
-      db.markApprovalStatus({
+      await db.markApprovalStatus({
         id,
         workspaceId: user.workspaceId,
         expectedStatus: "pending",
@@ -5816,7 +8187,7 @@ function createApp(options) {
       return;
     }
     if (decision === "reject") {
-      const marked = db.markApprovalStatus({
+      const marked = await db.markApprovalStatus({
         id,
         workspaceId: user.workspaceId,
         expectedStatus: "pending",
@@ -5828,7 +8199,7 @@ function createApp(options) {
         res.status(409).json({ error: "\u0417\u0430\u043F\u0440\u043E\u0441 \u0443\u0436\u0435 \u043E\u0431\u0440\u0430\u0431\u043E\u0442\u0430\u043D \u043F\u0430\u0440\u0430\u043B\u043B\u0435\u043B\u044C\u043D\u043E." });
         return;
       }
-      db.appendAudit({
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: "user",
         actorId: user.email,
@@ -5844,10 +8215,10 @@ function createApp(options) {
         resultSummary: `\u041E\u0442\u043A\u043B\u043E\u043D\u0435\u043D\u043E \u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u0435\u043C: ${apr.title}.`,
         errorMessage: null
       });
-      res.json({ ok: true, status: "rejected", approval: toFrontendApproval(db.getApproval(id, user.workspaceId)) });
+      res.json({ ok: true, status: "rejected", approval: toFrontendApproval(await db.getApproval(id, user.workspaceId)) });
       return;
     }
-    const claimed = db.claimApprovalForExecution(id, user.workspaceId, user.email);
+    const claimed = await db.claimApprovalForExecution(id, user.workspaceId, user.email);
     if (!claimed) {
       res.status(409).json({ error: "\u0417\u0430\u043F\u0440\u043E\u0441 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u0438\u044F \u0443\u0436\u0435 \u0432\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F \u0438\u043B\u0438 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D." });
       return;
@@ -5905,7 +8276,7 @@ function createApp(options) {
       const summary = String(
         exec.result.summary || exec.result.message || (exec.ok ? "\u0414\u0435\u0439\u0441\u0442\u0432\u0438\u0435 \u0443\u0441\u043F\u0435\u0448\u043D\u043E \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u043E." : exec.result.error || "\u0421\u0431\u043E\u0439 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u044F \u0438\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442\u0430.")
       );
-      db.finalizeApprovalExecution({
+      await db.finalizeApprovalExecution({
         id,
         workspaceId: user.workspaceId,
         finalStatus,
@@ -5915,12 +8286,12 @@ function createApp(options) {
         ok: exec.ok,
         status: finalStatus,
         result: exec.result,
-        approval: toFrontendApproval(db.getApproval(id, user.workspaceId)),
-        workspace: db.getWorkspace(user.workspaceId)
+        approval: toFrontendApproval(await db.getApproval(id, user.workspaceId)),
+        workspace: await db.getWorkspace(user.workspaceId)
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : "\u041D\u0435\u043E\u0436\u0438\u0434\u0430\u043D\u043D\u0430\u044F \u043E\u0448\u0438\u0431\u043A\u0430 \u043F\u0440\u0438 \u0432\u044B\u043F\u043E\u043B\u043D\u0435\u043D\u0438\u0438 \u043E\u0434\u043E\u0431\u0440\u0435\u043D\u043D\u043E\u0433\u043E \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u044F.";
-      db.finalizeApprovalExecution({
+      await db.finalizeApprovalExecution({
         id,
         workspaceId: user.workspaceId,
         finalStatus: "requires_manual_recovery",
@@ -5930,11 +8301,11 @@ function createApp(options) {
         ok: false,
         status: "requires_manual_recovery",
         error: errMsg,
-        approval: toFrontendApproval(db.getApproval(id, user.workspaceId))
+        approval: toFrontendApproval(await db.getApproval(id, user.workspaceId))
       });
     }
   });
-  app.post("/api/approvals/:id/recover", auth, requireCapability("execute_sensitive"), (req, res) => {
+  app.post("/api/approvals/:id/recover", auth, rejectIdentitySpoofing, requireCapability("execute_sensitive"), async (req, res) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
     const resolution = safeString(req.body?.resolution, 30);
@@ -5943,7 +8314,7 @@ function createApp(options) {
       res.status(400).json({ error: "\u0423\u043A\u0430\u0436\u0438\u0442\u0435 resolution (completed | rejected) \u0438 \u043A\u043E\u043C\u043C\u0435\u043D\u0442\u0430\u0440\u0438\u0439 \u0432\u043E\u0441\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u0438\u044F." });
       return;
     }
-    const ok = db.resolveManualRecovery({
+    const ok = await db.resolveManualRecovery({
       id,
       workspaceId: user.workspaceId,
       resolution,
@@ -5954,7 +8325,7 @@ function createApp(options) {
       res.status(409).json({ error: "\u0417\u0430\u043F\u0440\u043E\u0441 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u043D\u0435 \u043D\u0430\u0445\u043E\u0434\u0438\u0442\u0441\u044F \u0432 \u0441\u043E\u0441\u0442\u043E\u044F\u043D\u0438\u0438 failed / requires_manual_recovery." });
       return;
     }
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: "user",
       actorId: user.email,
@@ -5972,18 +8343,18 @@ function createApp(options) {
     });
     res.json({
       ok: true,
-      approval: toFrontendApproval(db.getApproval(id, user.workspaceId))
+      approval: toFrontendApproval(await db.getApproval(id, user.workspaceId))
     });
   });
-  app.get("/api/audit", auth, requireCapability("view_audit"), (req, res) => {
+  app.get("/api/audit", auth, rejectIdentitySpoofing, requireCapability("view_audit"), async (req, res) => {
     const user = getVerifiedUser(req);
     const limit = Number(req.query.limit || 100);
-    res.json({ entries: db.listAudit(user.workspaceId, Number.isFinite(limit) ? limit : 100) });
+    res.json({ entries: await db.listAudit(user.workspaceId, Number.isFinite(limit) ? limit : 100) });
   });
-  app.get("/api/tools", auth, requireCapability("read_data"), (_req, res) => {
+  app.get("/api/tools", auth, rejectIdentitySpoofing, requireCapability("read_data"), (_req, res) => {
     res.json({ tools: agentToolRegistry.list() });
   });
-  app.post("/api/tools/execute", auth, requireCapability("write_records"), async (req, res) => {
+  app.post("/api/tools/execute", auth, rejectIdentitySpoofing, requireCapability("write_records"), async (req, res) => {
     const user = getVerifiedUser(req);
     const name = safeString(req.body?.name, 80);
     const args = req.body?.args && typeof req.body.args === "object" ? req.body.args : {};
@@ -6002,7 +8373,7 @@ function createApp(options) {
     });
     res.status(outcome.status === "denied" ? 403 : outcome.ok ? 200 : 400).json(outcome);
   });
-  app.post("/api/ai/chat", auth, requireCapability("run_ai_chat"), async (req, res) => {
+  app.post("/api/ai/chat", auth, rejectIdentitySpoofing, requireCapability("run_ai_chat"), async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -6046,7 +8417,7 @@ function createApp(options) {
       res.status(status).json({ error: message, code: "AI_REQUEST_FAILED", executedTools: [] });
     }
   });
-  app.post("/api/ai/draft-reply", auth, requireCapability("run_ai_chat"), async (req, res) => {
+  app.post("/api/ai/draft-reply", auth, rejectIdentitySpoofing, requireCapability("run_ai_chat"), async (req, res) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -6069,7 +8440,7 @@ function createApp(options) {
       workspaceId: user.workspaceId,
       actor: { type: "agent", id: `draft-reply:${user.email}`, role: user.role }
     }) : { result: {} };
-    const knowledge = db.retrieveRelevantMemory(incomingMessage, user.workspaceId, 5);
+    const knowledge = await db.retrieveRelevantMemory(incomingMessage, user.workspaceId, 5);
     const deterministic = classifyTextDeterministic(incomingMessage);
     try {
       const interaction = await withTimeout3(
@@ -6113,18 +8484,25 @@ function createApp(options) {
   return { app, db, worker };
 }
 async function startServer() {
+  assertProductionStorageConfigured();
   const storageEnv = inspectStorageEnvironment();
   const engine = getExecutionEngineStatus();
-  if (IS_PROD && storageEnv.warning) {
-    logJson("warn", "storage_warning", { message: storageEnv.warning });
-  }
   if (IS_PROD && engine.warning) {
     logJson("warn", "execution_engine_warning", { message: engine.warning });
   }
   if (!getGeminiClient()) {
     logJson("warn", "ai_not_configured", { message: "GEMINI_API_KEY is not set; AI endpoints will return 503." });
   }
-  const { app, db, worker } = createApp();
+  const pgConfig = buildCloudSqlPoolConfig();
+  let storage;
+  if (pgConfig) {
+    const pgStorage = new PostgresCompanyStorage({ config: pgConfig });
+    await pgStorage.init();
+    storage = pgStorage;
+  } else {
+    storage = new CompanyDatabase();
+  }
+  const { app, db, worker } = createApp({ db: storage });
   if (!IS_PROD) {
     process.env.DISABLE_HMR = "true";
     const { createServer: createViteServer } = await import("vite");
@@ -6150,11 +8528,11 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path2.resolve(__dirname, "dist");
-    if (fs2.existsSync(distPath)) {
+    const distPath = path3.resolve(__dirname, "dist");
+    if (fs3.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path2.join(distPath, "index.html"));
+        res.sendFile(path3.join(distPath, "index.html"));
       });
     }
   }
@@ -6173,15 +8551,16 @@ async function startServer() {
     const forceTimer = setTimeout(() => process.exit(1), 1e4);
     forceTimer.unref();
     server.close(() => {
-      db.close();
-      logJson("info", "server_shutdown_complete", { signal });
-      process.exit(0);
+      void Promise.resolve(db.close()).finally(() => {
+        logJson("info", "server_shutdown_complete", { signal });
+        process.exit(0);
+      });
     });
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
-var isDirectEntry = process.argv[1] && path2.resolve(process.argv[1]) === __filename;
+var isDirectEntry = process.argv[1] && path3.resolve(process.argv[1]) === __filename;
 if (isDirectEntry) {
   startServer().catch((err) => {
     logJson("error", "server_start_failed", { error: err instanceof Error ? err.message : String(err) });

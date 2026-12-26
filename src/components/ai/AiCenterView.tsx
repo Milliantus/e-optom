@@ -374,7 +374,7 @@ export function AiCenterView({
                   <div>
                     <h2 className="text-sm font-semibold text-[#F1F5F9]">Операционный статус платформы</h2>
                     <p className="text-[11px] text-[#7D879B]">
-                      Реальные метрики серверного слоя SQLite, фонового воркера событий и реестра инструментов AI.
+                      Реальные метрики серверного хранилища, фонового воркера событий и реестра инструментов AI.
                     </p>
                   </div>
                   <button
@@ -398,7 +398,9 @@ export function AiCenterView({
                   <div>
                     <p className="text-[10px] text-[#7D879B]">База данных</p>
                     <p className={`mt-0.5 font-semibold ${health?.database?.ok ? 'text-emerald-400' : 'text-amber-400'}`}>
-                      {health?.database?.ok ? `SQLite v${health.database.version}` : 'Недоступна'}
+                      {health?.database?.ok
+                        ? `${health?.storage?.mode === 'production_postgres' ? 'PostgreSQL' : 'SQLite'} v${health.database.version}`
+                        : 'Недоступна'}
                     </p>
                     <p className="text-[10px] text-[#687387]">
                       Копий: {health?.database?.backupsCount ?? backups.length}
@@ -1120,7 +1122,9 @@ export function AiCenterView({
                   </div>
                   <div className="rounded-xl border border-[#252B37] bg-[#12151B] p-3.5 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[#E6E9EF]">Серверный SQLite (WAL)</span>
+                      <span className="font-semibold text-[#E6E9EF]">
+                        {health?.storage?.mode === 'production_postgres' ? 'Cloud SQL PostgreSQL' : 'Серверный SQLite (WAL)'}
+                      </span>
                       <span className={health?.database?.ok ? 'text-emerald-400' : 'text-amber-400'}>
                         {health?.database?.ok ? `v${health.database.version}` : 'Офлайн'}
                       </span>
@@ -1168,18 +1172,25 @@ export function AiCenterView({
                       <span className="font-semibold text-[#E6E9EF]">Движок фоновых задач</span>
                       <span
                         className={
-                          health?.executionEngine?.durableExternalQueue
-                            ? 'text-emerald-400'
-                            : 'text-amber-400'
+                          health?.executionEngine?.state === 'error'
+                            ? 'text-rose-400'
+                            : health?.executionEngine?.durableExternalQueue
+                              ? 'text-emerald-400'
+                              : 'text-amber-400'
                         }
                       >
-                        {health?.executionEngine?.durableExternalQueue ? 'Внешняя очередь' : 'Локальный воркер'}
+                        {health?.executionEngine?.state === 'error'
+                          ? 'Ошибка очереди'
+                          : health?.executionEngine?.durableExternalQueue
+                            ? 'Внешняя очередь'
+                            : 'Локальный воркер'}
                       </span>
                     </div>
                     <p className="mt-1 text-[11px] text-[#7D879B]">
                       {health?.executionEngine?.warning ||
+                        health?.executionEngine?.details ||
                         health?.executionEngine?.providerLabel ||
-                        'SQLite lease queue (встроенный воркер).'}
+                        'Локальная lease-очередь (встроенный воркер).'}
                     </p>
                   </div>
                   {(health?.channels ?? []).map((ch) => (
@@ -1230,7 +1241,7 @@ export function AiCenterView({
                   <div>
                     <h2 className="text-sm font-semibold text-[#F1F5F9]">Долгосрочная память и база знаний компании</h2>
                     <p className="mt-0.5 text-[11px] text-[#8E98AC]">
-                      Подтверждённые факты, операционные заметки и выводы AI хранятся в SQLite и подаются в контекст точечно по запросу.
+                      Подтверждённые факты, операционные заметки и выводы AI хранятся на сервере и подаются в контекст точечно по запросу.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

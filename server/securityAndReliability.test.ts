@@ -527,16 +527,40 @@ test('Scenario G: raw-byte HMAC webhook verification, Telegram/WhatsApp parsers,
       body: rawWa,
     });
     assert.equal(hookRes1.status, 202);
-    const j1 = (await hookRes1.json()) as { enqueuedEvents: string[]; updatedStatuses: number };
-    assert.equal(j1.enqueuedEvents.length, 1);
+    const j1 = (await hookRes1.json()) as {
+      enqueuedEvents: string[];
+      quarantinedCount: number;
+      updatedStatuses: number;
+    };
+    // Unbound sender must NOT fall back to DEFAULT_WORKSPACE_ID — must go to quarantine!
+    assert.equal(j1.enqueuedEvents.length, 0);
+    assert.equal(j1.quarantinedCount, 1);
     assert.equal(j1.updatedStatuses, 1);
     assert.equal(srv.db.listMessageDeliveries(DEFAULT_WORKSPACE_ID, 5)[0].status, 'delivered');
+    assert.equal(srv.db.listWebhookQuarantine(10).length >= 1, true);
+
+    // Bind sender explicitly, then send wamid.002 and verify routing + dedup
+    srv.db.bindChannelClient(DEFAULT_WORKSPACE_ID, 'whatsapp', '79001112233', 'cli-bound-1');
+    const waPayload2 = structuredClone(waPayload);
+    waPayload2.entry[0].changes[0].value.messages[0].id = 'wamid.002';
+    const rawWa2 = JSON.stringify(waPayload2);
+    const sigWa2 = 'sha256=' + crypto.createHmac('sha256', 'wa-raw-secret').update(Buffer.from(rawWa2, 'utf8')).digest('hex');
+
+    const hookBound1 = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sigWa2 },
+      body: rawWa2,
+    });
+    assert.equal(hookBound1.status, 202);
+    const jb1 = (await hookBound1.json()) as { enqueuedEvents: string[]; deduplicatedCount: number };
+    assert.equal(jb1.enqueuedEvents.length, 1);
+    assert.equal(jb1.deduplicatedCount, 0);
 
     // Duplicate delivery is deduplicated
     const hookRes2 = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sigWa },
-      body: rawWa,
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sigWa2 },
+      body: rawWa2,
     });
     const j2 = (await hookRes2.json()) as { deduplicatedCount: number };
     assert.equal(j2.deduplicatedCount, 1);
@@ -545,7 +569,7 @@ test('Scenario G: raw-byte HMAC webhook verification, Telegram/WhatsApp parsers,
     const badHook = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': 'sha256=' + '0'.repeat(64) },
-      body: rawWa,
+      body: rawWa2,
     });
     assert.equal(badHook.status, 401);
 
@@ -561,3 +585,474 @@ test('Scenario G: raw-byte HMAC webhook verification, Telegram/WhatsApp parsers,
     await srv.close();
   }
 });
+
+test('Scenario H (P0.1): PUT /api/workspace blocks employee privilege escalation, anti-spoofing headers/body, and protects approvals', async () => {
+  const dbFile = tmpDbPath('p01-rbac');
+  const srv = await startTestServer(dbFile);
+  try {
+    const setupRes = await fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@p01.ru', name: 'Owner', password: 'OwnerPassword1!' }),
+    });
+    assert.equal(setupRes.status, 201);
+    const { token: ownerToken } = (await setupRes.json()) as { token: string };
+
+    const invRes = await fetch(`${srv.baseUrl}/api/invitations`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'emp@p01.ru', role: 'employee' }),
+    });
+    const { inviteToken } = (await invRes.json()) as { inviteToken: string };
+    const accRes = await fetch(`${srv.baseUrl}/api/auth/accept-invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ inviteToken, name: 'Employee', password: 'EmpPassword1!' }),
+    });
+    const { token: empToken } = (await accRes.json()) as { token: string };
+
+    const snapRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    const snap = (await snapRes.json()) as { version: number; state: Record<string, any> };
+
+    // 1. Employee attempting to mutate each privileged section gets 403
+    const forbiddenMutations: Array<{ label: string; mutate: (s: Record<string, any>) => void }> = [
+      {
+        label: 'ai.permissions',
+        mutate: (s) => {
+          s.ai.permissions.write = 'auto';
+        },
+      },
+      {
+        label: 'ai.workflowRules',
+        mutate: (s) => {
+          s.ai.workflowRules[0].enabled = !s.ai.workflowRules[0].enabled;
+        },
+      },
+      {
+        label: 'ai.communicationMode',
+        mutate: (s) => {
+          s.ai.communicationMode = 'auto_low_risk';
+        },
+      },
+      {
+        label: 'company',
+        mutate: (s) => {
+          s.company.name = 'Hacked Corp';
+        },
+      },
+      {
+        label: 'modules',
+        mutate: (s) => {
+          s.modules[0].name = 'Tampered Module';
+        },
+      },
+      {
+        label: 'edges',
+        mutate: (s) => {
+          s.edges.pop();
+        },
+      },
+      {
+        label: 'employees',
+        mutate: (s) => {
+          s.employees[0].role = 'Fake CEO';
+        },
+      },
+      {
+        label: 'ai.approvals',
+        mutate: (s) => {
+          s.ai.approvals.push({
+            id: 'forged-apr',
+            status: 'completed',
+            title: 'Forged approval',
+          });
+        },
+      },
+    ];
+
+    for (const item of forbiddenMutations) {
+      const copy = structuredClone(snap.state);
+      item.mutate(copy);
+      const r = await fetch(`${srv.baseUrl}/api/workspace`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ state: copy, expectedVersion: snap.version }),
+      });
+      assert.equal(r.status, 403, `Expected 403 for employee mutating ${item.label}, got ${r.status}`);
+    }
+
+    // Verify DB state wasn't modified & denied audit entries exist
+    const afterAttempts = srv.db.getWorkspace(DEFAULT_WORKSPACE_ID);
+    assert.notEqual(afterAttempts.state.company.name, 'Hacked Corp');
+    const deniedAudits = srv.db.listAudit(DEFAULT_WORKSPACE_ID, 30).filter((a) => a.status === 'denied');
+    assert.equal(deniedAudits.length >= forbiddenMutations.length, true);
+
+    // 2. Specialized system-config / automations reject employee (403)
+    const sysEmp = await fetch(`${srv.baseUrl}/api/workspace/system-config`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ company: { ...snap.state.company, name: 'No' } }),
+    });
+    assert.equal(sysEmp.status, 403);
+
+    const autoEmp = await fetch(`${srv.baseUrl}/api/workspace/automations`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ communicationMode: 'auto_low_risk' }),
+    });
+    assert.equal(autoEmp.status, 403);
+
+    const patchBad = await fetch(`${srv.baseUrl}/api/workspace/records`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patch: { company: { name: 'Nope' } } }),
+    });
+    assert.equal(patchBad.status, 403);
+
+    // 3. Anti-spoofing guard blocks headers, query params & body actor/role/workspaceId spoofing
+    const spoofHeader = await fetch(`${srv.baseUrl}/api/workspace`, {
+      headers: { Authorization: `Bearer ${empToken}`, 'x-user-role': 'owner' },
+    });
+    assert.equal(spoofHeader.status, 403);
+
+    const spoofQuery = await fetch(`${srv.baseUrl}/api/workspace?role=owner`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(spoofQuery.status, 403);
+
+    const spoofBody = await fetch(`${srv.baseUrl}/api/tools/execute`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'getCompanySnapshot', args: {}, bypassApproval: true }),
+    });
+    assert.equal(spoofBody.status, 403);
+
+    const spoofWs = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId: 'ws-other', state: snap.state, expectedVersion: snap.version }),
+    });
+    assert.equal(spoofWs.status, 403);
+
+    // 4. Legitimate operational CRM write by employee succeeds (200) and enforces 409 optimistic lock
+    const okState = structuredClone(snap.state);
+    okState.tasks.push({
+      id: 'task-emp-ok',
+      title: 'Employee CRM task',
+      moduleId: 'tasks',
+      assigneeId: '',
+      status: 'todo',
+      priority: 'medium',
+      dueDate: new Date().toISOString().slice(0, 10),
+      description: 'Valid CRM update',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const okPut = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: okState, expectedVersion: snap.version }),
+    });
+    assert.equal(okPut.status, 200);
+    const savedSnap = (await okPut.json()) as { version: number };
+
+    // Reusing stale expectedVersion returns 409 Conflict
+    const conflictPut = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: okState, expectedVersion: snap.version }),
+    });
+    assert.equal(conflictPut.status, 409);
+
+    // Owner updates system-config; sensitive=auto is always clamped to 'approval'
+    const sysOwner = await fetch(`${srv.baseUrl}/api/workspace/system-config`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        permissions: { ...snap.state.ai.permissions, sensitive: 'auto', write: 'auto' },
+        expectedVersion: savedSnap.version,
+      }),
+    });
+    assert.equal(sysOwner.status, 200);
+    const sysUpdated = (await sysOwner.json()) as { state: { ai: { permissions: { sensitive: string; write: string } } } };
+    assert.equal(sysUpdated.state.ai.permissions.sensitive, 'approval');
+    assert.equal(sysUpdated.state.ai.permissions.write, 'auto');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Scenario I (P0.2): production owner setup requires OWNER_SETUP_TOKEN and concurrent bootstrap allows only single owner', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  const prevSetup = process.env.OWNER_SETUP_TOKEN;
+  delete process.env.OWNER_SETUP_TOKEN;
+  process.env.NODE_ENV = 'production';
+  const dbFile = tmpDbPath('p02-prod-setup');
+  const srv = await startTestServer(dbFile);
+  try {
+    const statusBlocked = await fetch(`${srv.baseUrl}/api/auth/status`);
+    const stJson = (await statusBlocked.json()) as { setupBlockedMissingProdToken: boolean; requiresSetupToken: boolean };
+    assert.equal(stJson.setupBlockedMissingProdToken, true);
+    assert.equal(stJson.requiresSetupToken, true);
+
+    const noTokenRes = await fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'boss@prod.ru', name: 'Boss', password: 'StrongPassword1!' }),
+    });
+    assert.equal(noTokenRes.status, 403);
+    const errJson = (await noTokenRes.json()) as { code: string };
+    assert.equal(errJson.code, 'SETUP_TOKEN_REQUIRED_IN_PROD');
+
+    // Provide token and test parallel race condition on setup-owner
+    process.env.OWNER_SETUP_TOKEN = 'prod-super-secret-999';
+    const [r1, r2] = await Promise.all([
+      fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner1@prod.ru',
+          name: 'Owner 1',
+          password: 'StrongPassword1!',
+          setupToken: 'prod-super-secret-999',
+        }),
+      }),
+      fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'owner2@prod.ru',
+          name: 'Owner 2',
+          password: 'StrongPassword2!',
+          setupToken: 'prod-super-secret-999',
+        }),
+      }),
+    ]);
+
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [201, 403]);
+    assert.equal(srv.db.countUsers(), 1);
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+    if (prevSetup === undefined) delete process.env.OWNER_SETUP_TOKEN;
+    else process.env.OWNER_SETUP_TOKEN = prevSetup;
+    await srv.close();
+  }
+});
+
+test('Scenario J (P0.3): cross-tenant webhooks isolate identical externalMessageId and delivery callbacks safely', async () => {
+  const prevWaSecret = process.env.WHATSAPP_APP_SECRET;
+  process.env.WHATSAPP_APP_SECRET = 'wa-multi-tenant-secret';
+  const dbFile = tmpDbPath('p03-webhook');
+  const srv = await startTestServer(dbFile);
+  try {
+    srv.db.ensureWorkspace('ws-alpha', 'Alpha Ltd', true);
+    srv.db.ensureWorkspace('ws-beta', 'Beta Ltd', true);
+
+    srv.db.bindChannelClient('ws-alpha', 'whatsapp', 'sender-alpha', 'cli-alpha-1');
+    srv.db.bindChannelClient('ws-beta', 'whatsapp', 'sender-beta', 'cli-beta-1');
+
+    // Both workspaces receive IDENTICAL externalMessageId = 'wamid.shared.100'
+    const makePayload = (sender: string, extId: string, statusExtId?: string) => ({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                contacts: [{ wa_id: sender, profile: { name: sender } }],
+                messages: [{ id: extId, from: sender, type: 'text', text: { body: `Message from ${sender}` } }],
+                statuses: statusExtId ? [{ id: statusExtId, status: 'delivered' }] : [],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const sign = (raw: string) =>
+      'sha256=' + crypto.createHmac('sha256', 'wa-multi-tenant-secret').update(Buffer.from(raw, 'utf8')).digest('hex');
+
+    const rawA = JSON.stringify(makePayload('sender-alpha', 'wamid.shared.100'));
+    const rawB = JSON.stringify(makePayload('sender-beta', 'wamid.shared.100'));
+
+    const resA = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sign(rawA) },
+      body: rawA,
+    });
+    const resB = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sign(rawB) },
+      body: rawB,
+    });
+    assert.equal(resA.status, 202);
+    assert.equal(resB.status, 202);
+    const ja = (await resA.json()) as { enqueuedEvents: string[]; deduplicatedCount: number };
+    const jb = (await resB.json()) as { enqueuedEvents: string[]; deduplicatedCount: number };
+    assert.equal(ja.enqueuedEvents.length, 1);
+    assert.equal(jb.enqueuedEvents.length, 1);
+    assert.equal(srv.db.listEvents('ws-alpha', 10).length, 1);
+    assert.equal(srv.db.listEvents('ws-beta', 10).length, 1);
+
+    // Identical outbound externalMessageId in two workspaces cannot be ambiguously mutated without workspace scope
+    srv.db.recordMessageDelivery({
+      workspaceId: 'ws-alpha',
+      channel: 'whatsapp',
+      conversationId: 'c-a',
+      recipient: 'sender-alpha',
+      status: 'sent',
+      externalMessageId: 'wamid.shared.dlv',
+      error: null,
+    });
+    srv.db.recordMessageDelivery({
+      workspaceId: 'ws-beta',
+      channel: 'whatsapp',
+      conversationId: 'c-b',
+      recipient: 'sender-beta',
+      status: 'sent',
+      externalMessageId: 'wamid.shared.dlv',
+      error: null,
+    });
+
+    const rawAmbStatus = JSON.stringify(makePayload('unknown-sender', 'wamid.amb.1', 'wamid.shared.dlv'));
+    const resAmb = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sign(rawAmbStatus) },
+      body: rawAmbStatus,
+    });
+    assert.equal(resAmb.status, 202);
+    const jAmb = (await resAmb.json()) as { updatedStatuses: number; quarantinedCount: number };
+    assert.equal(jAmb.updatedStatuses, 0);
+    assert.equal(jAmb.quarantinedCount, 2); // Both ambiguous status and unbound sender quarantined
+    assert.equal(srv.db.listMessageDeliveries('ws-alpha', 5)[0].status, 'sent');
+    assert.equal(srv.db.listMessageDeliveries('ws-beta', 5)[0].status, 'sent');
+
+    // Workspace-scoped webhook route updates ONLY ws-beta delivery
+    const rawScopedB = JSON.stringify(makePayload('sender-beta', 'wamid.scoped.b', 'wamid.shared.dlv'));
+    const resScopedB = await fetch(`${srv.baseUrl}/api/webhooks/whatsapp/ws-beta`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sign(rawScopedB) },
+      body: rawScopedB,
+    });
+    assert.equal(resScopedB.status, 202);
+    const jScoped = (await resScopedB.json()) as { updatedStatuses: number; enqueuedEvents: string[] };
+    assert.equal(jScoped.updatedStatuses, 1);
+    assert.equal(jScoped.enqueuedEvents.length, 1);
+    assert.equal(srv.db.listMessageDeliveries('ws-beta', 5)[0].status, 'delivered');
+    assert.equal(srv.db.listMessageDeliveries('ws-alpha', 5)[0].status, 'sent');
+  } finally {
+    if (prevWaSecret === undefined) delete process.env.WHATSAPP_APP_SECRET;
+    else process.env.WHATSAPP_APP_SECRET = prevWaSecret;
+    await srv.close();
+  }
+});
+
+test('Scenario K (P2.1): crash-mid-execution approval recovery moves executing to requires_manual_recovery and verifies payloadHash integrity', async () => {
+  const dbFile = tmpDbPath('p21-crash');
+  let srv = await startTestServer(dbFile);
+  let ownerToken = '';
+  let stuckAprId = '';
+  let tamperedAprId = '';
+
+  try {
+    const setupRes = await fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@p21.ru', name: 'Owner', password: 'StrongPassword1!' }),
+    });
+    assert.equal(setupRes.status, 201);
+    ownerToken = ((await setupRes.json()) as { token: string }).token;
+
+    // 1. Create an approval and simulate a process crash immediately after claimApprovalForExecution()
+    const aprRes = await fetch(`${srv.baseUrl}/api/approvals`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actionType: 'create_task',
+        permissionLevel: 'write',
+        title: 'Task interrupted by crash',
+        description: 'Crash mid-execution test',
+        reasoning: 'Simulating abrupt SIGKILL right after claim',
+        moduleId: 'tasks',
+        payload: { title: 'Interrupted Task', priority: 'high' },
+      }),
+    });
+    assert.equal(aprRes.status, 201);
+    stuckAprId = ((await aprRes.json()) as { approval: { id: string } }).approval.id;
+
+    const claimed = srv.db.claimApprovalForExecution(stuckAprId, DEFAULT_WORKSPACE_ID, 'owner@p21.ru');
+    assert.equal(claimed, true);
+    const midCrash = srv.db.getApproval(stuckAprId, DEFAULT_WORKSPACE_ID);
+    assert.equal(midCrash?.status, 'executing');
+    assert.equal(midCrash?.executedOnce, true);
+
+    // 2. Create another approval and tamper with its payload in SQLite to simulate DB/payload corruption
+    const aprTamperRes = await fetch(`${srv.baseUrl}/api/approvals`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        actionType: 'create_task',
+        permissionLevel: 'write',
+        title: 'Integrity guarded approval',
+        description: 'Hash integrity test',
+        reasoning: 'Verify pre-execution payloadHash validation',
+        moduleId: 'tasks',
+        payload: { title: 'Original Safe Title', priority: 'medium' },
+      }),
+    });
+    assert.equal(aprTamperRes.status, 201);
+    tamperedAprId = ((await aprTamperRes.json()) as { approval: { id: string } }).approval.id;
+
+    // Tamper stored payload_json without updating payload_hash (raw SQLite access via direct node:sqlite handle)
+    const internalRawDb = (srv.db as unknown as { db: { prepare: (s: string) => { run: (...a: unknown[]) => void } } }).db;
+    internalRawDb
+      .prepare('UPDATE approvals SET payload_json = ? WHERE id = ?')
+      .run(JSON.stringify({ title: 'Tampered Malicious Title', priority: 'high' }), tamperedAprId);
+  } finally {
+    await srv.close();
+  }
+
+  // Simulate process restart on same persistent SQLite DB file
+  srv = await startTestServer(dbFile);
+  try {
+    // 3. Recovery sweep on restart moves stuck executing -> requires_manual_recovery (NEVER auto-re-executes!)
+    const recoveredCount = srv.db.recoverStuckExecutingApprovals(new Date().toISOString(), DEFAULT_WORKSPACE_ID);
+    assert.equal(recoveredCount, 1);
+
+    const recoveredApr = srv.db.getApproval(stuckAprId, DEFAULT_WORKSPACE_ID);
+    assert.equal(recoveredApr?.status, 'requires_manual_recovery');
+
+    // Re-approving a requires_manual_recovery item must be rejected 409 (no duplicate execution!)
+    const replayRes = await fetch(`${srv.baseUrl}/api/approvals/${stuckAprId}/decide`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(replayRes.status, 409);
+
+    // Owner resolves manually with audit trail
+    const recRes = await fetch(`${srv.baseUrl}/api/approvals/${stuckAprId}/recover`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resolution: 'rejected', note: 'Проверено вручную после аварийного перезапуска' }),
+    });
+    assert.equal(recRes.status, 200);
+    assert.equal(srv.db.getApproval(stuckAprId, DEFAULT_WORKSPACE_ID)?.status, 'rejected');
+
+    // 4. Attempting to execute approval whose payload doesn't match payloadHash returns 409 and creates NO task
+    const tasksBefore = srv.db.getWorkspace(DEFAULT_WORKSPACE_ID).state.tasks.length;
+    const hashFailRes = await fetch(`${srv.baseUrl}/api/approvals/${tamperedAprId}/decide`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(hashFailRes.status, 409);
+    const tasksAfter = srv.db.getWorkspace(DEFAULT_WORKSPACE_ID).state.tasks.length;
+    assert.equal(tasksAfter, tasksBefore);
+  } finally {
+    await srv.close();
+  }
+});
+

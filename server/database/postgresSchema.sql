@@ -152,11 +152,23 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 
 CREATE TABLE IF NOT EXISTS provider_webhooks (
-  external_message_id TEXT PRIMARY KEY,
-  channel TEXT NOT NULL,
   workspace_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  external_message_id TEXT NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workspace_id, channel, external_message_id)
+);
+
+CREATE TABLE IF NOT EXISTS webhook_quarantine (
+  id TEXT PRIMARY KEY,
+  channel TEXT NOT NULL,
+  external_message_id TEXT NOT NULL,
+  sender_external_id TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE INDEX IF NOT EXISTS idx_quarantine_channel ON webhook_quarantine(channel, received_at DESC);
 
 CREATE TABLE IF NOT EXISTS channel_bindings (
   id TEXT PRIMARY KEY,
@@ -167,6 +179,7 @@ CREATE TABLE IF NOT EXISTS channel_bindings (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (workspace_id, channel, external_id)
 );
+CREATE INDEX IF NOT EXISTS idx_bindings_lookup ON channel_bindings(channel, external_id);
 
 CREATE TABLE IF NOT EXISTS message_deliveries (
   id TEXT PRIMARY KEY,
@@ -182,6 +195,7 @@ CREATE TABLE IF NOT EXISTS message_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_ws ON message_deliveries(workspace_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_deliveries_ext_id ON message_deliveries(external_message_id);
+CREATE INDEX IF NOT EXISTS idx_deliveries_tenant_ext ON message_deliveries(workspace_id, channel, external_message_id);
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
@@ -193,6 +207,7 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_users_ws ON users(workspace_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(role) WHERE role = 'owner';
 
 CREATE TABLE IF NOT EXISTS invitations (
   token_hash TEXT PRIMARY KEY,
@@ -215,5 +230,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 INSERT INTO schema_migrations (version, name)
-VALUES (2, 'production_postgres_multitenant_v2')
+VALUES (2, 'production_postgres_multitenant_v2'),
+       (3, 'p11_tenant_webhooks_quarantine_single_owner_v3')
 ON CONFLICT (version) DO NOTHING;

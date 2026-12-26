@@ -8,7 +8,7 @@ import {
   revokeUserSessions,
   updateUserRole,
 } from '../../services/authClient';
-import { fetchChannelDeliveries, verifySmtpChannel } from '../../services/aiAgentService';
+import { fetchChannelDeliveries, verifyAllChannels, verifySmtpChannel } from '../../services/aiAgentService';
 import { formatDateTime } from '../../utils/formatters';
 
 interface UsersAndChannelsPanelProps {
@@ -42,6 +42,10 @@ export function UsersAndChannelsPanel({ currentUser, onNotify }: UsersAndChannel
   const [latestInviteToken, setLatestInviteToken] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [smtpResult, setSmtpResult] = useState<{ ok: boolean; detail: string } | null>(null);
+  const [channelProbeResults, setChannelProbeResults] = useState<Record<
+    string,
+    { ok: boolean; state: string; detail: string }
+  > | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -103,6 +107,21 @@ export function UsersAndChannelsPanel({ currentUser, onNotify }: UsersAndChannel
       const res = await verifySmtpChannel();
       setSmtpResult({ ok: res.ok, detail: res.detail });
       onNotify(res.detail);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyAllChannels = async () => {
+    setBusy(true);
+    try {
+      const res = await verifyAllChannels();
+      setChannelProbeResults(res.results);
+      const okCount = Object.values(res.results).filter((item) => item.ok).length;
+      const total = Object.keys(res.results).length;
+      onNotify(`Проверка каналов завершена: подключено ${okCount} из ${total}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Ошибка проверки каналов.');
     } finally {
       setBusy(false);
     }
@@ -244,14 +263,24 @@ export function UsersAndChannelsPanel({ currentUser, onNotify }: UsersAndChannel
             <h2 className="text-sm font-semibold text-[#F1F5F9]">Доставки внешних сообщений и проверка SMTP</h2>
           </div>
           {canManageUsers && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleVerifySmtp()}
-              className="rounded-md border border-[#2C3546] bg-[#161B24] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:text-white disabled:opacity-50"
-            >
-              Проверить SMTP
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleVerifySmtp()}
+                className="rounded-md border border-[#2C3546] bg-[#161B24] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:text-white disabled:opacity-50"
+              >
+                Проверить SMTP
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleVerifyAllChannels()}
+                className="rounded-md border border-[#2C3546] bg-[#161B24] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] hover:text-white disabled:opacity-50"
+              >
+                Проверить все каналы
+              </button>
+            </div>
           )}
         </div>
 
@@ -265,6 +294,29 @@ export function UsersAndChannelsPanel({ currentUser, onNotify }: UsersAndChannel
           >
             {smtpResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <XCircle className="h-4 w-4 shrink-0" />}
             <span>{smtpResult.detail}</span>
+          </div>
+        )}
+
+        {channelProbeResults && (
+          <div className="grid gap-2 sm:grid-cols-2">
+            {Object.entries(channelProbeResults).map(([channelKey, probe]) => (
+              <div
+                key={channelKey}
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  probe.ok
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                    : probe.state === 'error'
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                      : 'border-[#252B37] bg-[#12151B] text-[#9AA4B8]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold uppercase">{channelKey}</span>
+                  <span className="text-[11px]">{probe.state}</span>
+                </div>
+                <p className="mt-1 text-[11px] opacity-90">{probe.detail}</p>
+              </div>
+            ))}
           </div>
         )}
 

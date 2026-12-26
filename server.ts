@@ -9,6 +9,7 @@ import {
   CompanyDatabase,
   ConflictError,
   DEFAULT_WORKSPACE_ID,
+  OwnerExistsError,
   canonicalHash,
   toFrontendApproval,
   type MemoryKind,
@@ -18,6 +19,8 @@ import {
 import {
   createLoginRateLimiter,
   getVerifiedUser,
+  hasCapability,
+  rejectIdentitySpoofing,
   requireAuth,
   requireCapability,
   verifyOwnerSetupToken,
@@ -29,14 +32,22 @@ import {
   parseCrmWebhook,
   parseTelegramUpdate,
   parseWhatsAppWebhook,
+  verifyChannelConnections,
   verifySmtpConnection,
   verifyWebhookSignatureRaw,
   type ChannelId,
 } from './server/channels.ts';
-import { inspectStorageEnvironment } from './server/database/postgresConfig.ts';
+import {
+  assertProductionStorageConfigured,
+  buildCloudSqlPoolConfig,
+  inspectStorageEnvironment,
+} from './server/database/postgresConfig.ts';
+import { PostgresCompanyStorage } from './server/database/postgresStorage.ts';
+import type { CompanyStorage } from './server/database/storage.ts';
 import { runCompanyAiOrchestrator } from './server/orchestrator.ts';
-import { EventWorker, getExecutionEngineStatus } from './server/worker.ts';
-import type { CompanyEventType } from './src/types/ai.ts';
+import { EventWorker, getExecutionEngineStatus, verifyWorkerPushSignature } from './server/worker.ts';
+import type { CompanyEventType, PermissionLevel, WorkflowActionType } from './src/types/ai.ts';
+import type { ModuleId, WorkspaceState } from './src/types/business.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -150,19 +161,22 @@ const DRAFT_RESPONSE_SCHEMA = {
   ],
 };
 
-function buildAuthenticatedIntegrationHealth(
-  db: CompanyDatabase,
+async function buildAuthenticatedIntegrationHealth(
+  db: CompanyStorage,
   worker: EventWorker,
   workspaceId: string,
 ) {
   const aiConfigured = Boolean(getGeminiClient());
-  const dbHealth = db.checkHealth();
   const storageEnv = inspectStorageEnvironment();
-  const executionEngine = getExecutionEngineStatus();
+  const [dbHealth, executionEngine, queueStats, pendingApprovalRows, wfRuns] = await Promise.all([
+    Promise.resolve(db.checkHealth()),
+    worker.getExecutionQueue().verifyConnection(),
+    Promise.resolve(db.getQueueStats(workspaceId)),
+    Promise.resolve(db.listApprovals(workspaceId, 'pending')),
+    Promise.resolve(db.listWorkflowRuns(workspaceId, 50)),
+  ]);
   const workerStatus = worker.getStatus();
-  const queueStats = db.getQueueStats(workspaceId);
-  const pendingApprovals = db.listApprovals(workspaceId, 'pending').length;
-  const wfRuns = db.listWorkflowRuns(workspaceId, 50);
+  const pendingApprovals = pendingApprovalRows.length;
   const failedWorkflows = wfRuns.filter((r) => r.status === 'failed').length;
   const channels = getChannelStatuses();
 
@@ -189,16 +203,146 @@ function buildAuthenticatedIntegrationHealth(
         id: 'postgresql',
         name: 'Cloud SQL PostgreSQL',
         configured: storageEnv.mode === 'production_postgres',
-        state: storageEnv.mode === 'production_postgres' ? 'configured' : 'disconnected',
-        details: storageEnv.warning || storageEnv.providerLabel,
+        state:
+          storageEnv.mode === 'production_postgres'
+            ? dbHealth.ok
+              ? 'connected'
+              : 'error'
+            : 'disconnected',
+        details: dbHealth.error || storageEnv.warning || storageEnv.providerLabel,
+      },
+      {
+        id: 'execution_queue',
+        name: 'Очередь выполнения (Cloud Tasks / Pub/Sub)',
+        configured: executionEngine.mode !== 'local_in_process_worker',
+        state: executionEngine.state,
+        details: executionEngine.details,
       },
     ],
     serverTime: new Date().toISOString(),
   };
 }
 
-export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker }) {
-  const db = options?.db ?? new CompanyDatabase();
+function validateWorkspaceMutationPermissions(
+  role: UserRole,
+  currentState: WorkspaceState,
+  nextStateRaw: unknown,
+): { allowed: true; nextState: WorkspaceState } | { allowed: false; code: string; section: string; reason: string } {
+  if (!nextStateRaw || typeof nextStateRaw !== 'object') {
+    return {
+      allowed: false,
+      code: 'INVALID_WORKSPACE_PAYLOAD',
+      section: 'state',
+      reason: 'Некорректное тело рабочей области.',
+    };
+  }
+  const nextState = nextStateRaw as WorkspaceState;
+
+  // Prevent tampering with authoritative approvals via generic PUT /api/workspace
+  if (
+    nextState.ai &&
+    'approvals' in nextState.ai &&
+    canonicalHash(nextState.ai.approvals ?? []) !== canonicalHash(currentState.ai.approvals ?? [])
+  ) {
+    return {
+      allowed: false,
+      code: 'APPROVAL_MUTATION_FORBIDDEN',
+      section: 'ai.approvals',
+      reason: 'Очередь одобрений защищена серверной машиной состояний. Используйте /api/approvals и /api/approvals/:id/decide.',
+    };
+  }
+
+  // System config sections: company profile, modules map, edges, AI permission policy -> owner/admin only
+  if (!hasCapability(role, 'manage_integrations')) {
+    if (nextState.company && canonicalHash(nextState.company) !== canonicalHash(currentState.company)) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'company',
+        reason: `Роль ${role} не имеет прав на изменение профиля компании.`,
+      };
+    }
+    if (nextState.modules && canonicalHash(nextState.modules) !== canonicalHash(currentState.modules)) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'modules',
+        reason: `Роль ${role} не имеет прав на изменение структуры модулей компании.`,
+      };
+    }
+    if (nextState.edges && canonicalHash(nextState.edges) !== canonicalHash(currentState.edges)) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'edges',
+        reason: `Роль ${role} не имеет прав на изменение связей между модулями.`,
+      };
+    }
+    if (
+      nextState.ai?.permissions &&
+      canonicalHash(nextState.ai.permissions) !== canonicalHash(currentState.ai.permissions)
+    ) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'ai.permissions',
+        reason: `Роль ${role} не имеет прав на изменение матрицы разрешений AI.`,
+      };
+    }
+  }
+
+  // Automation rules -> manage_automations (owner, admin, manager)
+  if (
+    !hasCapability(role, 'manage_automations') &&
+    nextState.ai?.workflowRules &&
+    canonicalHash(nextState.ai.workflowRules) !== canonicalHash(currentState.ai.workflowRules)
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_SECTION_MUTATION',
+      section: 'ai.workflowRules',
+      reason: `Роль ${role} не имеет прав на изменение правил автоматизации.`,
+    };
+  }
+
+  // Communication mode -> approve_actions (owner, admin, manager)
+  if (
+    !hasCapability(role, 'approve_actions') &&
+    nextState.ai?.communicationMode &&
+    nextState.ai.communicationMode !== currentState.ai.communicationMode
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_SECTION_MUTATION',
+      section: 'ai.communicationMode',
+      reason: `Роль ${role} не имеет прав на изменение режима коммуникаций Company AI.`,
+    };
+  }
+
+  // Employee directory changes -> manager, admin, owner (never employee)
+  if (
+    role === 'employee' &&
+    nextState.employees &&
+    canonicalHash(nextState.employees) !== canonicalHash(currentState.employees)
+  ) {
+    return {
+      allowed: false,
+      code: 'FORBIDDEN_SECTION_MUTATION',
+      section: 'employees',
+      reason: 'Сотрудник не может изменять справочник сотрудников и оргструктуру.',
+    };
+  }
+
+  // Enforce invariant: sensitive operations must NEVER bypass human approval
+  if (nextState.ai?.permissions?.sensitive === 'auto') {
+    nextState.ai.permissions.sensitive = 'approval';
+  }
+
+  return { allowed: true, nextState };
+}
+
+export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker }) {
+  const db: CompanyStorage = options?.db ?? new CompanyDatabase();
   const worker =
     options?.worker ??
     new EventWorker(db, {
@@ -251,10 +395,11 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
   app.use('/api/ai', createRateLimiter(30, 60_000));
 
   // ===== PUBLIC ENDPOINTS ONLY (No operational data or secrets) =====
-  app.get('/api/health', (_req: Request, res: Response) => {
+  app.get('/api/health', async (_req: Request, res: Response) => {
     const storageEnv = inspectStorageEnvironment();
     const engine = getExecutionEngineStatus();
-    const dbOk = db.checkHealth().ok;
+    const dbHealth = await db.checkHealth();
+    const dbOk = dbHealth.ok;
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
       status: dbOk ? 'healthy' : 'degraded',
@@ -273,16 +418,20 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.download(zipPath, 'business-os-full-project.zip');
   });
 
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
+  app.get('/api/auth/status', async (_req: Request, res: Response) => {
+    const hasOwner = (await db.countUsers()) > 0;
+    const hasSetupToken = Boolean(process.env.OWNER_SETUP_TOKEN?.trim());
+    const prodMode = process.env.NODE_ENV === 'production';
     res.json({
-      hasOwner: db.countUsers() > 0,
-      requiresSetupToken: Boolean(process.env.OWNER_SETUP_TOKEN?.trim()),
+      hasOwner,
+      requiresSetupToken: hasSetupToken || prodMode,
+      setupBlockedMissingProdToken: prodMode && !hasSetupToken && !hasOwner,
     });
   });
 
-  // Strict one-time owner bootstrap (locked forever after first owner is created)
-  app.post('/api/auth/setup-owner', (req: AuthenticatedRequest, res: Response) => {
-    if (db.countUsers() > 0) {
+  // Strict one-time atomic owner bootstrap (locked forever after first owner is created)
+  app.post('/api/auth/setup-owner', async (req: AuthenticatedRequest, res: Response) => {
+    if ((await db.countUsers()) > 0) {
       res.status(403).json({
         error: 'Владелец системы уже создан. Повторная инициализация заблокирована.',
         code: 'OWNER_ALREADY_EXISTS',
@@ -294,7 +443,10 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       typeof req.body?.setupToken === 'string' ? req.body.setupToken : undefined,
     );
     if (!tokenCheck.allowed) {
-      res.status(403).json({ error: tokenCheck.reason, code: 'SETUP_TOKEN_INVALID' });
+      res.status(403).json({
+        error: tokenCheck.reason,
+        code: tokenCheck.code ?? 'SETUP_TOKEN_INVALID',
+      });
       return;
     }
 
@@ -308,16 +460,14 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
 
     try {
-      db.ensureWorkspace(DEFAULT_WORKSPACE_ID, companyName || 'Основная компания', false);
-      const user = db.createUser({
+      const { user, token } = await db.claimFirstOwner({
         email,
         name,
         password,
-        role: 'owner',
         workspaceId: DEFAULT_WORKSPACE_ID,
+        companyName: companyName || 'Основная компания',
       });
-      const token = db.createSession(user.id);
-      db.appendAudit({
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: 'user',
         actorId: user.email,
@@ -335,6 +485,13 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       });
       res.status(201).json({ user, token });
     } catch (err) {
+      if (err instanceof OwnerExistsError) {
+        res.status(403).json({
+          error: err.message,
+          code: 'OWNER_ALREADY_EXISTS',
+        });
+        return;
+      }
       res.status(409).json({
         error: err instanceof Error ? err.message : 'Не удалось создать владельца.',
       });
@@ -349,7 +506,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     });
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
     const email = safeString(req.body?.email, 160).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
@@ -364,7 +521,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
 
-    const user = db.authenticateUser(email, password);
+    const user = await db.authenticateUser(email, password);
     if (!user) {
       loginLimiter.recordFailure(limiterKey);
       res.status(401).json({ error: 'Неверный email или пароль.', code: 'INVALID_CREDENTIALS' });
@@ -372,8 +529,8 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
 
     loginLimiter.reset(limiterKey);
-    const token = db.createSession(user.id);
-    db.appendAudit({
+    const token = await db.createSession(user.id);
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: 'user',
       actorId: user.email,
@@ -392,7 +549,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.json({ user, token });
   });
 
-  app.post('/api/auth/accept-invite', (req: Request, res: Response) => {
+  app.post('/api/auth/accept-invite', async (req: Request, res: Response) => {
     const inviteToken = safeString(req.body?.inviteToken, 200);
     const name = safeString(req.body?.name, 120);
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -401,9 +558,9 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
     try {
-      const user = db.acceptInvitation({ inviteToken, name, password });
-      const token = db.createSession(user.id);
-      db.appendAudit({
+      const user = await db.acceptInvitation({ inviteToken, name, password });
+      const token = await db.createSession(user.id);
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: 'user',
         actorId: user.email,
@@ -425,11 +582,18 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
   });
 
-  // ===== VERIFIED INBOUND WEBHOOKS (Raw-body HMAC + Real parsers) =====
-  app.post('/api/webhooks/:channel', async (req: AuthenticatedRequest, res: Response) => {
+  // ===== VERIFIED INBOUND WEBHOOKS (Raw-body HMAC + Strict Tenant Isolation + Quarantine) =====
+  const webhookRateLimiter = createRateLimiter(120, 60_000);
+  const handleInboundWebhook = async (req: AuthenticatedRequest, res: Response) => {
     const channel = safeString(req.params.channel, 30) as ChannelId;
     if (!['telegram', 'whatsapp', 'crm_webhook'].includes(channel)) {
       res.status(404).json({ error: 'Неизвестный канал webhook.' });
+      return;
+    }
+
+    const explicitWorkspaceId = req.params.workspaceId ? safeString(req.params.workspaceId, 80) : undefined;
+    if (explicitWorkspaceId && !(await db.workspaceExists(explicitWorkspaceId))) {
+      res.status(404).json({ error: 'Указанная рабочая область не найдена.', code: 'UNKNOWN_WORKSPACE' });
       return;
     }
 
@@ -462,9 +626,31 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
 
     let updatedStatuses = 0;
+    let quarantinedCount = 0;
+
     for (const st of statusUpdates) {
-      if (db.updateDeliveryStatusByExternalId(st.externalMessageId, st.status, st.error ?? null)) {
+      const statusResult = await db.updateDeliveryStatusByExternalId({
+        workspaceId: explicitWorkspaceId,
+        channel,
+        externalMessageId: st.externalMessageId,
+        status: st.status,
+        error: st.error ?? null,
+      });
+      if (statusResult.updated) {
         updatedStatuses += 1;
+      } else if (statusResult.reason === 'ambiguous_workspace') {
+        quarantinedCount += 1;
+        await db.quarantineWebhookMessage({
+          channel,
+          externalMessageId: `status:${st.externalMessageId}`,
+          senderExternalId: st.externalMessageId,
+          reason: 'ambiguous_delivery_status_workspace',
+          payload: {
+            externalMessageId: st.externalMessageId,
+            status: st.status,
+            error: st.error ?? null,
+          },
+        });
       }
     }
 
@@ -472,32 +658,52 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     let deduplicatedCount = 0;
 
     for (const msg of messages) {
-      const binding = db.findClientByChannelExternalId(channel, msg.senderExternalId);
-      const targetWsId = binding?.workspaceId ?? DEFAULT_WORKSPACE_ID;
-      const targetClientId = binding?.clientId ?? msg.clientId ?? null;
+      const target = await db.resolveWebhookTarget({
+        channel,
+        senderExternalId: msg.senderExternalId,
+        explicitWorkspaceId,
+        payloadClientId: msg.clientId,
+      });
 
-      const isNew = db.registerWebhookMessage(msg.externalMessageId, channel, targetWsId);
+      if (!target.resolved) {
+        quarantinedCount += 1;
+        await db.quarantineWebhookMessage({
+          channel,
+          externalMessageId: msg.externalMessageId,
+          senderExternalId: msg.senderExternalId,
+          reason: target.reason,
+          payload: {
+            senderName: msg.senderName ?? null,
+            clientId: msg.clientId ?? null,
+            explicitWorkspaceId: explicitWorkspaceId ?? null,
+            textPreview: msg.text.slice(0, 240),
+          },
+        });
+        continue;
+      }
+
+      const isNew = await db.registerWebhookMessage(msg.externalMessageId, channel, target.workspaceId);
       if (!isNew) {
         deduplicatedCount += 1;
         continue;
       }
 
       const cls = classifyTextDeterministic(msg.text);
-      const enq = db.enqueueEvent({
-        workspaceId: targetWsId,
-        idempotencyKey: `webhook:${channel}:${msg.externalMessageId}`,
+      const enq = await db.enqueueEvent({
+        workspaceId: target.workspaceId,
+        idempotencyKey: `webhook:${target.workspaceId}:${channel}:${msg.externalMessageId}`,
         type: cls.shouldEscalate ? 'customer_complaint' : 'new_message',
         severity: cls.shouldEscalate ? 'critical' : cls.urgency === 'high' ? 'warning' : 'info',
         title: `Входящее сообщение (${channel})${msg.senderName ? ` от ${msg.senderName}` : ''}`,
         description: msg.text,
         moduleId: 'clients',
-        entityId: targetClientId,
+        entityId: target.clientId,
         payload: {
           channel,
           externalMessageId: msg.externalMessageId,
           senderExternalId: msg.senderExternalId,
           senderName: msg.senderName ?? null,
-          matchedBinding: Boolean(binding),
+          matchedBinding: target.matchedBinding,
           classification: cls,
         },
       });
@@ -509,32 +715,65 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       receivedMessages: messages.length,
       enqueuedEvents,
       deduplicatedCount,
+      quarantinedCount,
       updatedStatuses,
     });
+  };
+
+  app.post('/api/webhooks/:channel', webhookRateLimiter, handleInboundWebhook);
+  app.post('/api/webhooks/:channel/:workspaceId', webhookRateLimiter, handleInboundWebhook);
+
+  // ===== SIGNED WORKER PUSH TARGET (Cloud Tasks / Pub/Sub Push) =====
+  app.post('/api/worker/push', async (req: AuthenticatedRequest, res: Response) => {
+    const rawBody = req.rawBody ?? Buffer.alloc(0);
+    const sigHeader = req.headers['x-worker-push-signature'] as string | undefined;
+    const sig = verifyWorkerPushSignature(rawBody, sigHeader);
+    if (!sig.valid) {
+      res.status(401).json({ error: sig.reason, code: 'INVALID_WORKER_SIGNATURE' });
+      return;
+    }
+
+    const eventId = safeString(req.body?.eventId, 120);
+    if (!eventId) {
+      res.status(400).json({ error: 'Отсутствует eventId в теле задачи воркера.' });
+      return;
+    }
+    const evt = db.getEventById ? await db.getEventById(eventId) : null;
+    if (!evt) {
+      res.status(404).json({ error: `Событие "${eventId}" не найдено.` });
+      return;
+    }
+    if (evt.status === 'completed') {
+      res.json({ ok: true, skipped: true, status: evt.status });
+      return;
+    }
+    await worker.processEvent(evt);
+    const updated = db.getEventById ? await db.getEventById(eventId) : null;
+    res.json({ ok: true, eventId: evt.id, status: updated?.status ?? 'processed' });
   });
 
-  // ===== AUTHENTICATED SESSION ROUTES =====
-  app.get('/api/auth/me', auth, (req: AuthenticatedRequest, res: Response) => {
+  // ===== AUTHENTICATED SESSION ROUTES (Reject spoofing headers/query/body across all protected routes) =====
+  app.get('/api/auth/me', auth, rejectIdentitySpoofing, (req: AuthenticatedRequest, res: Response) => {
     res.json({ authenticated: true, user: getVerifiedUser(req) });
   });
 
-  app.post('/api/auth/logout', auth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authToken) db.deleteSession(req.authToken);
+  app.post('/api/auth/logout', auth, rejectIdentitySpoofing, async (req: AuthenticatedRequest, res: Response) => {
+    if (req.authToken) await db.deleteSession(req.authToken);
     res.json({ ok: true });
   });
 
-  app.get('/api/integrations/health', auth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/integrations/health', auth, rejectIdentitySpoofing, async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    res.json(buildAuthenticatedIntegrationHealth(db, worker, user.workspaceId));
+    res.json(await buildAuthenticatedIntegrationHealth(db, worker, user.workspaceId));
   });
 
   // ===== USER, ROLE, INVITATION & SESSION MANAGEMENT (owner/admin only) =====
-  app.get('/api/users', auth, requireCapability('manage_users'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/users', auth, rejectIdentitySpoofing, requireCapability('manage_users'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    res.json({ users: db.listUsersByWorkspace(user.workspaceId) });
+    res.json({ users: await db.listUsersByWorkspace(user.workspaceId) });
   });
 
-  app.patch('/api/users/:id/role', auth, requireCapability('manage_users'), (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/users/:id/role', auth, rejectIdentitySpoofing, requireCapability('manage_users'), async (req: AuthenticatedRequest, res: Response) => {
     const actor = getVerifiedUser(req);
     const targetId = safeString(req.params.id, 80);
     const nextRole = safeString(req.body?.role, 30) as UserRole;
@@ -542,7 +781,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       res.status(400).json({ error: 'Допустимые роли для назначения: admin, manager, employee.' });
       return;
     }
-    const wsUsers = db.listUsersByWorkspace(actor.workspaceId);
+    const wsUsers = await db.listUsersByWorkspace(actor.workspaceId);
     const target = wsUsers.find((u) => u.id === targetId);
     if (!target) {
       res.status(404).json({ error: 'Пользователь не найден в вашей рабочей области.' });
@@ -557,8 +796,8 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
 
-    const updated = db.updateUserRole(targetId, actor.workspaceId, nextRole);
-    db.appendAudit({
+    const updated = await db.updateUserRole(targetId, actor.workspaceId, nextRole);
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: 'user',
       actorId: actor.email,
@@ -577,16 +816,16 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.json({ user: updated });
   });
 
-  app.post('/api/users/:id/revoke-sessions', auth, requireCapability('manage_users'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/users/:id/revoke-sessions', auth, rejectIdentitySpoofing, requireCapability('manage_users'), async (req: AuthenticatedRequest, res: Response) => {
     const actor = getVerifiedUser(req);
     const targetId = safeString(req.params.id, 80);
-    const target = db.listUsersByWorkspace(actor.workspaceId).find((u) => u.id === targetId);
+    const target = (await db.listUsersByWorkspace(actor.workspaceId)).find((u) => u.id === targetId);
     if (!target) {
       res.status(404).json({ error: 'Пользователь не найден в вашей рабочей области.' });
       return;
     }
-    const revokedCount = db.revokeUserSessions(targetId);
-    db.appendAudit({
+    const revokedCount = await db.revokeUserSessions(targetId);
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: 'user',
       actorId: actor.email,
@@ -605,12 +844,12 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.json({ ok: true, revokedCount });
   });
 
-  app.get('/api/invitations', auth, requireCapability('manage_users'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/invitations', auth, rejectIdentitySpoofing, requireCapability('manage_users'), async (req: AuthenticatedRequest, res: Response) => {
     const actor = getVerifiedUser(req);
-    res.json({ invitations: db.listInvitations(actor.workspaceId) });
+    res.json({ invitations: await db.listInvitations(actor.workspaceId) });
   });
 
-  app.post('/api/invitations', auth, requireCapability('manage_users'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/invitations', auth, rejectIdentitySpoofing, requireCapability('manage_users'), async (req: AuthenticatedRequest, res: Response) => {
     const actor = getVerifiedUser(req);
     const email = safeString(req.body?.email, 160).toLowerCase();
     const role = safeString(req.body?.role, 30) as Exclude<UserRole, 'owner'>;
@@ -623,13 +862,13 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
 
-    const { inviteToken, record } = db.createInvitation({
+    const { inviteToken, record } = await db.createInvitation({
       workspaceId: actor.workspaceId,
       email,
       role,
       createdBy: actor.email,
     });
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: 'user',
       actorId: actor.email,
@@ -659,13 +898,13 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     });
   });
 
-  // ===== CHANNEL BINDINGS, DELIVERIES & SMTP VERIFICATION =====
-  app.get('/api/channels/bindings', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  // ===== CHANNEL BINDINGS, QUARANTINE, DELIVERIES & SMTP VERIFICATION =====
+  app.get('/api/channels/bindings', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    res.json({ bindings: db.listChannelBindings(user.workspaceId) });
+    res.json({ bindings: await db.listChannelBindings(user.workspaceId) });
   });
 
-  app.post('/api/channels/bindings', auth, requireCapability('manage_channels'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/channels/bindings', auth, rejectIdentitySpoofing, requireCapability('manage_channels'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const channel = safeString(req.body?.channel, 30) as ChannelId;
     const externalId = safeString(req.body?.externalId, 120);
@@ -674,44 +913,88 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       res.status(400).json({ error: 'Обязательны channel, externalId и clientId.' });
       return;
     }
-    db.bindChannelClient(user.workspaceId, channel, externalId, clientId);
-    res.status(201).json({ ok: true, bindings: db.listChannelBindings(user.workspaceId) });
+    await db.bindChannelClient(user.workspaceId, channel, externalId, clientId);
+    res.status(201).json({ ok: true, bindings: await db.listChannelBindings(user.workspaceId) });
   });
 
-  app.get('/api/channels/deliveries', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/channels/quarantine', auth, rejectIdentitySpoofing, requireCapability('manage_channels'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    res.json({ deliveries: db.listMessageDeliveries(user.workspaceId, 60) });
+    const items = (await db.listWebhookQuarantine(100)).filter((item) => {
+      const explicitWs = item.payload?.explicitWorkspaceId;
+      return !explicitWs || explicitWs === user.workspaceId;
+    });
+    res.json({ quarantine: items });
   });
 
-  app.post('/api/channels/verify-smtp', auth, requireCapability('manage_channels'), async (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/channels/deliveries', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    res.json({ deliveries: await db.listMessageDeliveries(user.workspaceId, 60) });
+  });
+
+  app.post('/api/channels/verify-smtp', auth, rejectIdentitySpoofing, requireCapability('manage_channels'), async (_req: AuthenticatedRequest, res: Response) => {
     const result = await verifySmtpConnection();
     res.status(result.ok ? 200 : 503).json(result);
   });
 
-  // ===== AUTHORITATIVE WORKSPACE (Strict workspaceId isolation) =====
-  app.get('/api/workspace', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/channels/verify', auth, rejectIdentitySpoofing, requireCapability('manage_channels'), async (req: AuthenticatedRequest, res: Response) => {
+    const rawChannel = safeString(req.body?.channel, 30);
+    const channel = ['email', 'telegram', 'whatsapp', 'crm_webhook'].includes(rawChannel)
+      ? (rawChannel as ChannelId)
+      : undefined;
+    const verification = await verifyChannelConnections(channel);
+    res.json(verification);
+  });
+
+  // ===== AUTHORITATIVE WORKSPACE (Strict workspaceId isolation & RBAC section checks) =====
+  app.get('/api/workspace', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     try {
-      res.json(db.getWorkspace(user.workspaceId));
+      res.json(await db.getWorkspace(user.workspaceId));
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка загрузки рабочей области.' });
     }
   });
 
-  app.put('/api/workspace', auth, requireCapability('write_records'), (req: AuthenticatedRequest, res: Response) => {
+  app.put('/api/workspace', auth, rejectIdentitySpoofing, requireCapability('write_records'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     try {
-      const state = req.body?.state;
+      const current = await db.getWorkspace(user.workspaceId);
+      const check = validateWorkspaceMutationPermissions(user.role, current.state, req.body?.state);
+      if (!check.allowed) {
+        await db.appendAudit({
+          workspaceId: user.workspaceId,
+          actorType: 'user',
+          actorId: user.email,
+          initiatingEvent: 'workspace_put_denied',
+          targetModule: check.section,
+          targetEntityId: null,
+          operation: 'put_workspace_denied',
+          permissionLevel: 'sensitive',
+          permissionDecision: 'denied',
+          approvalId: null,
+          payloadHash: canonicalHash({ role: user.role, section: check.section, code: check.code }),
+          status: 'denied',
+          resultSummary: `Отклонено изменение секции ${check.section} ролью ${user.role}: ${check.code}.`,
+          errorMessage: check.reason,
+        });
+        res.status(403).json({
+          error: check.reason,
+          code: check.code,
+          section: check.section,
+        });
+        return;
+      }
+
       const expectedVersion =
         typeof req.body?.expectedVersion === 'number' ? req.body.expectedVersion : undefined;
-      const saved = db.saveWorkspace(state, expectedVersion, user.workspaceId);
+      const saved = await db.saveWorkspace(check.nextState, expectedVersion, user.workspaceId);
       res.json(saved);
     } catch (err) {
       if (err instanceof ConflictError) {
         res.status(409).json({
           error: err.message,
           currentVersion: err.currentVersion,
-          latest: db.getWorkspace(user.workspaceId),
+          latest: await db.getWorkspace(user.workspaceId),
         });
         return;
       }
@@ -719,31 +1002,189 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
   });
 
-  app.get('/api/workspace/backups', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
-    const user = getVerifiedUser(req);
-    res.json({ backups: db.listBackups(user.workspaceId) });
-  });
-
-  app.post('/api/workspace/backups', auth, requireCapability('import_reset'), (req: AuthenticatedRequest, res: Response) => {
-    const user = getVerifiedUser(req);
-    const reason = safeString(req.body?.reason, 160) || 'Ручная резервная копия';
-    res.status(201).json(db.createBackup(reason, user.workspaceId));
-  });
-
-  app.post('/api/workspace/import', auth, requireCapability('import_reset'), (req: AuthenticatedRequest, res: Response) => {
+  // Specialized protected configuration route (owner / admin only)
+  app.put('/api/workspace/system-config', auth, rejectIdentitySpoofing, requireCapability('manage_integrations'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     try {
-      const saved = db.importWorkspaceWithBackup(req.body?.state, user.email, user.workspaceId);
+      const current = await db.getWorkspace(user.workspaceId);
+      const next: WorkspaceState = {
+        ...current.state,
+        company: req.body?.company ? req.body.company : current.state.company,
+        modules: Array.isArray(req.body?.modules) ? req.body.modules : current.state.modules,
+        edges: Array.isArray(req.body?.edges) ? req.body.edges : current.state.edges,
+        ai: {
+          ...current.state.ai,
+          permissions: req.body?.permissions
+            ? { ...current.state.ai.permissions, ...req.body.permissions, sensitive: 'approval' }
+            : current.state.ai.permissions,
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      };
+      const expectedVersion =
+        typeof req.body?.expectedVersion === 'number' ? req.body.expectedVersion : current.version;
+      const saved = await db.saveWorkspace(next, expectedVersion, user.workspaceId);
+      await db.appendAudit({
+        workspaceId: user.workspaceId,
+        actorType: 'user',
+        actorId: user.email,
+        initiatingEvent: 'system_config_update',
+        targetModule: 'company',
+        targetEntityId: null,
+        operation: 'update_system_config',
+        permissionLevel: 'sensitive',
+        permissionDecision: 'approved',
+        approvalId: null,
+        payloadHash: canonicalHash({
+          company: Boolean(req.body?.company),
+          modules: Boolean(req.body?.modules),
+          edges: Boolean(req.body?.edges),
+          permissions: Boolean(req.body?.permissions),
+        }),
+        status: 'ok',
+        resultSummary: `Обновлена системная конфигурация пользователем ${user.email} (${user.role}).`,
+        errorMessage: null,
+      });
+      res.json(saved);
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId),
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка обновления конфигурации системы.' });
+    }
+  });
+
+  // Specialized automation route (owner / admin / manager only)
+  app.put('/api/workspace/automations', auth, rejectIdentitySpoofing, requireCapability('manage_automations'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    try {
+      const current = await db.getWorkspace(user.workspaceId);
+      const next: WorkspaceState = {
+        ...current.state,
+        ai: {
+          ...current.state.ai,
+          workflowRules: Array.isArray(req.body?.workflowRules)
+            ? req.body.workflowRules
+            : current.state.ai.workflowRules,
+          communicationMode: req.body?.communicationMode ?? current.state.ai.communicationMode,
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      };
+      const expectedVersion =
+        typeof req.body?.expectedVersion === 'number' ? req.body.expectedVersion : current.version;
+      const saved = await db.saveWorkspace(next, expectedVersion, user.workspaceId);
+      await db.appendAudit({
+        workspaceId: user.workspaceId,
+        actorType: 'user',
+        actorId: user.email,
+        initiatingEvent: 'automations_update',
+        targetModule: 'ai',
+        targetEntityId: null,
+        operation: 'update_automations',
+        permissionLevel: 'workflow',
+        permissionDecision: 'approved',
+        approvalId: null,
+        payloadHash: canonicalHash({ rulesCount: saved.state.ai.workflowRules.length, mode: saved.state.ai.communicationMode }),
+        status: 'ok',
+        resultSummary: `Обновлены правила автоматизации (${user.email}).`,
+        errorMessage: null,
+      });
+      res.json(saved);
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId),
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка обновления правил автоматизации.' });
+    }
+  });
+
+  // Safe operational records patch route (explicitly rejects privileged sections)
+  app.patch('/api/workspace/records', auth, rejectIdentitySpoofing, requireCapability('write_records'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    const patch = req.body?.patch;
+    if (!patch || typeof patch !== 'object') {
+      res.status(400).json({ error: 'Обязателен объект patch с операционными коллекциями.' });
+      return;
+    }
+    const allowedKeys = new Set([
+      'deals',
+      'clients',
+      'marketingChannels',
+      'products',
+      'orders',
+      'productionJobs',
+      'transactions',
+      'tasks',
+      'documents',
+      'customItems',
+      'auditLog',
+    ]);
+    for (const key of Object.keys(patch as Record<string, unknown>)) {
+      if (!allowedKeys.has(key)) {
+        res.status(403).json({
+          error: `Изменение секции "${key}" через PATCH /api/workspace/records запрещено.`,
+          code: 'FORBIDDEN_SECTION_MUTATION',
+        });
+        return;
+      }
+    }
+    try {
+      const current = await db.getWorkspace(user.workspaceId);
+      const next: WorkspaceState = {
+        ...current.state,
+        ...(patch as Partial<WorkspaceState>),
+        lastUpdatedAt: new Date().toISOString(),
+      };
+      const expectedVersion =
+        typeof req.body?.expectedVersion === 'number' ? req.body.expectedVersion : current.version;
+      res.json(await db.saveWorkspace(next, expectedVersion, user.workspaceId));
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        res.status(409).json({
+          error: err.message,
+          currentVersion: err.currentVersion,
+          latest: await db.getWorkspace(user.workspaceId),
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка обновления записей.' });
+    }
+  });
+
+  app.get('/api/workspace/backups', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    res.json({ backups: await db.listBackups(user.workspaceId) });
+  });
+
+  app.post('/api/workspace/backups', auth, rejectIdentitySpoofing, requireCapability('import_reset'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    const reason = safeString(req.body?.reason, 160) || 'Ручная резервная копия';
+    res.status(201).json(await db.createBackup(reason, user.workspaceId));
+  });
+
+  app.post('/api/workspace/import', auth, rejectIdentitySpoofing, requireCapability('import_reset'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    try {
+      const saved = await db.importWorkspaceWithBackup(req.body?.state, user.email, user.workspaceId);
       res.json(saved);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Ошибка импорта рабочей области.' });
     }
   });
 
-  app.post('/api/workspace/reset', auth, requireCapability('import_reset'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/workspace/reset', auth, rejectIdentitySpoofing, requireCapability('import_reset'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     try {
-      const saved = db.resetWorkspaceWithBackup(user.email, user.workspaceId);
+      const saved = await db.resetWorkspaceWithBackup(user.email, user.workspaceId);
       res.json(saved);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Ошибка сброса данных.' });
@@ -751,13 +1192,13 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
   });
 
   // ===== COMPANY KNOWLEDGE & LONG-TERM MEMORY =====
-  app.get('/api/memory', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/memory', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const kind = safeString(req.query.kind, 32) as MemoryKind | '';
     const query = safeString(req.query.query, 160);
     const moduleId = safeString(req.query.moduleId, 60);
     res.json({
-      records: db.listMemory({
+      records: await db.listMemory({
         workspaceId: user.workspaceId,
         kind: kind || undefined,
         query: query || undefined,
@@ -767,7 +1208,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     });
   });
 
-  app.post('/api/memory', auth, requireCapability('manage_memory'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/memory', auth, rejectIdentitySpoofing, requireCapability('manage_memory'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const title = safeString(req.body?.title, 180);
     const content = safeString(req.body?.content, 3000);
@@ -781,7 +1222,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     const verification = (['confirmed', 'inferred', 'recommendation'].includes(safeString(req.body?.verification, 30))
       ? safeString(req.body?.verification, 30)
       : 'confirmed') as MemoryVerification;
-    const rec = db.createMemory({
+    const rec = await db.createMemory({
       workspaceId: user.workspaceId,
       kind,
       category: safeString(req.body?.category, 80) || 'База знаний',
@@ -792,7 +1233,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       moduleId: safeString(req.body?.moduleId, 60) || null,
       entityId: safeString(req.body?.entityId, 80) || null,
     });
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: 'user',
       actorId: user.email,
@@ -811,10 +1252,10 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.status(201).json({ record: rec });
   });
 
-  app.patch('/api/memory/:id', auth, requireCapability('manage_memory'), (req: AuthenticatedRequest, res: Response) => {
+  app.patch('/api/memory/:id', auth, rejectIdentitySpoofing, requireCapability('manage_memory'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
-    const updated = db.updateMemory(
+    const updated = await db.updateMemory(
       id,
       {
         title: typeof req.body?.title === 'string' ? req.body.title : undefined,
@@ -833,9 +1274,9 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.json({ record: updated });
   });
 
-  app.delete('/api/memory/:id', auth, requireCapability('manage_memory'), (req: AuthenticatedRequest, res: Response) => {
+  app.delete('/api/memory/:id', auth, rejectIdentitySpoofing, requireCapability('manage_memory'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    const deleted = db.deleteMemory(safeString(req.params.id, 80), user.workspaceId);
+    const deleted = await db.deleteMemory(safeString(req.params.id, 80), user.workspaceId);
     if (!deleted) {
       res.status(404).json({ error: 'Запись памяти не найдена.' });
       return;
@@ -844,17 +1285,22 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
   });
 
   // ===== PERSISTENT EVENTS & WORKFLOW RUNS =====
-  app.get('/api/events', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/events', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
+    const [events, stats, executionEngine] = await Promise.all([
+      Promise.resolve(db.listEvents(user.workspaceId, 60)),
+      Promise.resolve(db.getQueueStats(user.workspaceId)),
+      worker.getExecutionQueue().verifyConnection(),
+    ]);
     res.json({
-      events: db.listEvents(user.workspaceId, 60),
-      stats: db.getQueueStats(user.workspaceId),
+      events,
+      stats,
       worker: worker.getStatus(),
-      executionEngine: getExecutionEngineStatus(),
+      executionEngine,
     });
   });
 
-  app.post('/api/events', auth, requireCapability('manage_automations'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/events', auth, rejectIdentitySpoofing, requireCapability('manage_automations'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const type = safeString(req.body?.type, 60) as CompanyEventType;
     const title = safeString(req.body?.title, 200);
@@ -862,7 +1308,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       res.status(400).json({ error: 'Обязательны type и title события.' });
       return;
     }
-    const enqueued = db.enqueueEvent({
+    const enqueued = await db.enqueueEvent({
       workspaceId: user.workspaceId,
       idempotencyKey: safeString(req.body?.idempotencyKey, 160) || undefined,
       type,
@@ -882,27 +1328,76 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     res.status(enqueued.deduplicated ? 200 : 201).json(enqueued);
   });
 
-  app.post('/api/events/scan', auth, requireCapability('manage_automations'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/events/scan', auth, rejectIdentitySpoofing, requireCapability('manage_automations'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    const scan = worker.runScheduledScan(user.workspaceId);
+    const scan = await worker.runScheduledScan(user.workspaceId);
     const processed = await worker.tick(20);
-    res.json({ ...scan, processed, stats: db.getQueueStats(user.workspaceId) });
+    res.json({ ...scan, processed, stats: await db.getQueueStats(user.workspaceId) });
   });
 
-  app.get('/api/workflows/runs', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/events/scan-all', auth, rejectIdentitySpoofing, requireCapability('manage_integrations'), async (_req: AuthenticatedRequest, res: Response) => {
+    const summary = await worker.runScheduledScanAll();
+    const processed = await worker.tick(30);
+    res.json({ ...summary, processed });
+  });
+
+  app.get('/api/workflows/runs', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
-    res.json({ runs: db.listWorkflowRuns(user.workspaceId, 60) });
+    res.json({ runs: await db.listWorkflowRuns(user.workspaceId, 60) });
   });
 
   // ===== BOUND, SINGLE-USE APPROVAL STATE MACHINE =====
-  app.get('/api/approvals', auth, requireCapability('read_data'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/approvals', auth, rejectIdentitySpoofing, requireCapability('read_data'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const status = safeString(req.query.status, 40) || undefined;
-    const rows = db.listApprovals(user.workspaceId, status);
+    const rows = await db.listApprovals(user.workspaceId, status);
     res.json({ approvals: rows.map(toFrontendApproval), rawApprovals: rows });
   });
 
-  app.post('/api/approvals/:id/decide', auth, requireCapability('approve_actions'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/approvals', auth, rejectIdentitySpoofing, requireCapability('run_ai_chat'), async (req: AuthenticatedRequest, res: Response) => {
+    const user = getVerifiedUser(req);
+    const title = safeString(req.body?.title, 200);
+    const actionType = safeString(req.body?.actionType, 60) as WorkflowActionType;
+    const moduleId = (safeString(req.body?.moduleId, 60) || 'company') as ModuleId;
+    if (!title || !actionType) {
+      res.status(400).json({ error: 'Обязательны title и actionType.' });
+      return;
+    }
+    const sourceRaw = safeString(req.body?.source, 30);
+    const source = (['chat', 'workflow', 'communication', 'tool'].includes(sourceRaw) ? sourceRaw : 'chat') as
+      | 'chat'
+      | 'workflow'
+      | 'communication'
+      | 'tool';
+    const permRaw = safeString(req.body?.permissionLevel, 30);
+    const permissionLevel = (
+      ['read', 'analyze', 'draft', 'write', 'workflow', 'external_message', 'sensitive'].includes(permRaw)
+        ? permRaw
+        : 'write'
+    ) as PermissionLevel;
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object' ? (req.body.payload as Record<string, unknown>) : {};
+
+    const created = await db.createApproval({
+      workspaceId: user.workspaceId,
+      source,
+      trigger: safeString(req.body?.trigger, 160) || `user:${user.email}`,
+      actionType,
+      permissionLevel,
+      title,
+      description: safeString(req.body?.description, 1000) || title,
+      reasoning: safeString(req.body?.reasoning, 1000) || 'Запрошено пользователем в Company AI.',
+      moduleId,
+      targetEntityId: safeString(req.body?.targetEntityId, 80) || null,
+      payload,
+    });
+    res.status(201).json({
+      approval: toFrontendApproval(created),
+      rawApproval: created,
+    });
+  });
+
+  app.post('/api/approvals/:id/decide', auth, rejectIdentitySpoofing, requireCapability('approve_actions'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
     const decision = safeString(req.body?.decision, 20);
@@ -911,7 +1406,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
 
-    const apr = db.getApproval(id, user.workspaceId);
+    const apr = await db.getApproval(id, user.workspaceId);
     if (!apr) {
       res.status(404).json({ error: 'Запрос одобрения не найден.' });
       return;
@@ -923,7 +1418,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
     if (new Date(apr.expiresAt).getTime() < Date.now()) {
-      db.markApprovalStatus({
+      await db.markApprovalStatus({
         id,
         workspaceId: user.workspaceId,
         expectedStatus: 'pending',
@@ -946,7 +1441,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
 
     if (decision === 'reject') {
-      const marked = db.markApprovalStatus({
+      const marked = await db.markApprovalStatus({
         id,
         workspaceId: user.workspaceId,
         expectedStatus: 'pending',
@@ -958,7 +1453,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
         res.status(409).json({ error: 'Запрос уже обработан параллельно.' });
         return;
       }
-      db.appendAudit({
+      await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: 'user',
         actorId: user.email,
@@ -974,12 +1469,12 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
         resultSummary: `Отклонено пользователем: ${apr.title}.`,
         errorMessage: null,
       });
-      res.json({ ok: true, status: 'rejected', approval: toFrontendApproval(db.getApproval(id, user.workspaceId)!) });
+      res.json({ ok: true, status: 'rejected', approval: toFrontendApproval((await db.getApproval(id, user.workspaceId))!) });
       return;
     }
 
     // Atomic state transition: pending -> executing (locked executed_once = 1)
-    const claimed = db.claimApprovalForExecution(id, user.workspaceId, user.email);
+    const claimed = await db.claimApprovalForExecution(id, user.workspaceId, user.email);
     if (!claimed) {
       res.status(409).json({ error: 'Запрос одобрения уже выполняется или выполнен.' });
       return;
@@ -1049,7 +1544,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
           (exec.ok ? 'Действие успешно выполнено.' : exec.result.error || 'Сбой выполнения инструмента.'),
       );
 
-      db.finalizeApprovalExecution({
+      await db.finalizeApprovalExecution({
         id,
         workspaceId: user.workspaceId,
         finalStatus,
@@ -1060,12 +1555,12 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
         ok: exec.ok,
         status: finalStatus,
         result: exec.result,
-        approval: toFrontendApproval(db.getApproval(id, user.workspaceId)!),
-        workspace: db.getWorkspace(user.workspaceId),
+        approval: toFrontendApproval((await db.getApproval(id, user.workspaceId))!),
+        workspace: await db.getWorkspace(user.workspaceId),
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Неожиданная ошибка при выполнении одобренного действия.';
-      db.finalizeApprovalExecution({
+      await db.finalizeApprovalExecution({
         id,
         workspaceId: user.workspaceId,
         finalStatus: 'requires_manual_recovery',
@@ -1075,13 +1570,13 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
         ok: false,
         status: 'requires_manual_recovery',
         error: errMsg,
-        approval: toFrontendApproval(db.getApproval(id, user.workspaceId)!),
+        approval: toFrontendApproval((await db.getApproval(id, user.workspaceId))!),
       });
     }
   });
 
   // Audited manual recovery for failed / requires_manual_recovery approvals (owner/admin only)
-  app.post('/api/approvals/:id/recover', auth, requireCapability('execute_sensitive'), (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/approvals/:id/recover', auth, rejectIdentitySpoofing, requireCapability('execute_sensitive'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const id = safeString(req.params.id, 80);
     const resolution = safeString(req.body?.resolution, 30);
@@ -1091,7 +1586,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       return;
     }
 
-    const ok = db.resolveManualRecovery({
+    const ok = await db.resolveManualRecovery({
       id,
       workspaceId: user.workspaceId,
       resolution,
@@ -1102,7 +1597,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
       res.status(409).json({ error: 'Запрос не найден или не находится в состоянии failed / requires_manual_recovery.' });
       return;
     }
-    db.appendAudit({
+    await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: 'user',
       actorId: user.email,
@@ -1120,23 +1615,23 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     });
     res.json({
       ok: true,
-      approval: toFrontendApproval(db.getApproval(id, user.workspaceId)!),
+      approval: toFrontendApproval((await db.getApproval(id, user.workspaceId))!),
     });
   });
 
   // ===== IMMUTABLE AUDIT LOG =====
-  app.get('/api/audit', auth, requireCapability('view_audit'), (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/audit', auth, rejectIdentitySpoofing, requireCapability('view_audit'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const limit = Number(req.query.limit || 100);
-    res.json({ entries: db.listAudit(user.workspaceId, Number.isFinite(limit) ? limit : 100) });
+    res.json({ entries: await db.listAudit(user.workspaceId, Number.isFinite(limit) ? limit : 100) });
   });
 
   // ===== AGENT TOOL REGISTRY API =====
-  app.get('/api/tools', auth, requireCapability('read_data'), (_req: Request, res: Response) => {
+  app.get('/api/tools', auth, rejectIdentitySpoofing, requireCapability('read_data'), (_req: Request, res: Response) => {
     res.json({ tools: agentToolRegistry.list() });
   });
 
-  app.post('/api/tools/execute', auth, requireCapability('write_records'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/tools/execute', auth, rejectIdentitySpoofing, requireCapability('write_records'), async (req: AuthenticatedRequest, res: Response) => {
     const user = getVerifiedUser(req);
     const name = safeString(req.body?.name, 80);
     const args = req.body?.args && typeof req.body.args === 'object' ? (req.body.args as Record<string, unknown>) : {};
@@ -1157,7 +1652,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
   });
 
   // ===== COMPANY AI ORCHESTRATOR (Bounded, Workspace-Isolated) =====
-  app.post('/api/ai/chat', auth, requireCapability('run_ai_chat'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/ai/chat', auth, rejectIdentitySpoofing, requireCapability('run_ai_chat'), async (req: AuthenticatedRequest, res: Response) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1205,7 +1700,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
     }
   });
 
-  app.post('/api/ai/draft-reply', auth, requireCapability('run_ai_chat'), async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/ai/draft-reply', auth, rejectIdentitySpoofing, requireCapability('run_ai_chat'), async (req: AuthenticatedRequest, res: Response) => {
     const ai = getGeminiClient();
     if (!ai) {
       res.status(503).json({
@@ -1232,7 +1727,7 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
           actor: { type: 'agent', id: `draft-reply:${user.email}`, role: user.role },
         })
       : { result: {} };
-    const knowledge = db.retrieveRelevantMemory(incomingMessage, user.workspaceId, 5);
+    const knowledge = await db.retrieveRelevantMemory(incomingMessage, user.workspaceId, 5);
     const deterministic = classifyTextDeterministic(incomingMessage);
 
     try {
@@ -1281,11 +1776,11 @@ export function createApp(options?: { db?: CompanyDatabase; worker?: EventWorker
 }
 
 async function startServer() {
+  // P1: Fail closed in NODE_ENV=production if PostgreSQL is not configured (NO SQLite fallback!)
+  assertProductionStorageConfigured();
+
   const storageEnv = inspectStorageEnvironment();
   const engine = getExecutionEngineStatus();
-  if (IS_PROD && storageEnv.warning) {
-    logJson('warn', 'storage_warning', { message: storageEnv.warning });
-  }
   if (IS_PROD && engine.warning) {
     logJson('warn', 'execution_engine_warning', { message: engine.warning });
   }
@@ -1293,7 +1788,17 @@ async function startServer() {
     logJson('warn', 'ai_not_configured', { message: 'GEMINI_API_KEY is not set; AI endpoints will return 503.' });
   }
 
-  const { app, db, worker } = createApp();
+  const pgConfig = buildCloudSqlPoolConfig();
+  let storage: CompanyStorage;
+  if (pgConfig) {
+    const pgStorage = new PostgresCompanyStorage({ config: pgConfig });
+    await pgStorage.init();
+    storage = pgStorage;
+  } else {
+    storage = new CompanyDatabase();
+  }
+
+  const { app, db, worker } = createApp({ db: storage });
 
   if (!IS_PROD) {
     process.env.DISABLE_HMR = 'true';
@@ -1346,9 +1851,10 @@ async function startServer() {
     const forceTimer = setTimeout(() => process.exit(1), 10_000);
     forceTimer.unref();
     server.close(() => {
-      db.close();
-      logJson('info', 'server_shutdown_complete', { signal });
-      process.exit(0);
+      void Promise.resolve(db.close()).finally(() => {
+        logJson('info', 'server_shutdown_complete', { signal });
+        process.exit(0);
+      });
     });
   };
   process.on('SIGINT', () => shutdown('SIGINT'));

@@ -27,18 +27,105 @@ const MERGEABLE_ARRAY_KEYS: Array<keyof WorkspaceState> = [
   'tasks',
   'documents',
   'customItems',
+  'modules',
+  'edges',
 ];
 
 function timestampOf(rec: Record<string, unknown>): number {
-  const raw = rec.updatedAt || rec.createdAt || rec.date;
+  const raw = rec.updatedAt || rec.timestamp || rec.createdAt || rec.date;
   if (typeof raw !== 'string') return 0;
   const t = Date.parse(raw);
   return Number.isFinite(t) ? t : 0;
 }
 
+function mergeArrayById<T extends Record<string, unknown>>(
+  baseArr: T[],
+  localArr: T[],
+  serverArr: T[],
+  collectionName: string,
+  conflictedCollections: string[],
+): T[] {
+  const baseMap = new Map(baseArr.map((r) => [String(r.id), JSON.stringify(r)]));
+  const localMap = new Map(localArr.map((r) => [String(r.id), r]));
+  const serverMap = new Map(serverArr.map((r) => [String(r.id), r]));
+  const allIds = new Set<string>([...localMap.keys(), ...serverMap.keys()]);
+
+  const nextList: T[] = [];
+  for (const id of allIds) {
+    const bStr = baseMap.get(id);
+    const l = localMap.get(id);
+    const s = serverMap.get(id);
+    const lStr = l ? JSON.stringify(l) : undefined;
+    const sStr = s ? JSON.stringify(s) : undefined;
+
+    if (lStr === sStr) {
+      if (s) nextList.push(s);
+    } else if (baseArr.length > 0 && lStr === bStr) {
+      if (s) nextList.push(s);
+    } else if (baseArr.length > 0 && sStr === bStr) {
+      if (l) nextList.push(l);
+    } else if (!s && l && !baseMap.has(id)) {
+      nextList.push(l);
+    } else if (!l && s && !baseMap.has(id)) {
+      nextList.push(s);
+    } else if (l && s) {
+      conflictedCollections.push(collectionName);
+      nextList.push(timestampOf(l) >= timestampOf(s) ? l : s);
+    } else if (s) {
+      nextList.push(s);
+    } else if (l) {
+      nextList.push(l);
+    }
+  }
+  return nextList;
+}
+
+function mergeAppendOnlyById<T extends { id: string }>(
+  primary: T[],
+  secondary: T[],
+  sortOrder: 'asc' | 'desc',
+  limit: number,
+): T[] {
+  const map = new Map<string, T>();
+  for (const item of secondary) {
+    map.set(item.id, item);
+  }
+  for (const item of primary) {
+    map.set(item.id, item);
+  }
+  const combined = Array.from(map.values()).sort((a, b) => {
+    const ta = timestampOf(a as unknown as Record<string, unknown>);
+    const tb = timestampOf(b as unknown as Record<string, unknown>);
+    return sortOrder === 'desc' ? tb - ta : ta - tb;
+  });
+  return sortOrder === 'desc' ? combined.slice(0, limit) : combined.slice(-limit);
+}
+
+function mergeValueThreeWay<T>(
+  baseVal: T | undefined,
+  localVal: T,
+  serverVal: T,
+  sectionName: string,
+  conflictedCollections: string[],
+): T {
+  const lStr = JSON.stringify(localVal);
+  const sStr = JSON.stringify(serverVal);
+  if (lStr === sStr) return serverVal;
+  if (baseVal === undefined) {
+    conflictedCollections.push(sectionName);
+    return serverVal;
+  }
+  const bStr = JSON.stringify(baseVal);
+  if (lStr === bStr) return serverVal;
+  if (sStr === bStr) return localVal;
+  conflictedCollections.push(sectionName);
+  return serverVal;
+}
+
 /**
- * Pure 3-way-style collection merge keyed by record `id`.
- * Keeps non-conflicting additions/edits from both sides and detects genuine same-record conflicts.
+ * Pure 3-way merge across the full WorkspaceState (CRM records, modules, edges,
+ * company profile, AI permissions/workflowRules/conversations/logs).
+ * Preserves non-conflicting additions/edits from both sides and flags genuine conflicts.
  */
 export function mergeWorkspaceStates(
   base: WorkspaceState | null,
@@ -55,53 +142,90 @@ export function mergeWorkspaceStates(
     const baseArr = base ? (base[key] as unknown as Array<Record<string, unknown>>) : [];
     const localArr = local[key] as unknown as Array<Record<string, unknown>>;
     const serverArr = server[key] as unknown as Array<Record<string, unknown>>;
-
-    const baseMap = new Map(baseArr.map((r) => [String(r.id), JSON.stringify(r)]));
-    const localMap = new Map(localArr.map((r) => [String(r.id), r]));
-    const serverMap = new Map(serverArr.map((r) => [String(r.id), r]));
-    const allIds = new Set<string>([...localMap.keys(), ...serverMap.keys()]);
-
-    const nextList: Array<Record<string, unknown>> = [];
-    for (const id of allIds) {
-      const bStr = baseMap.get(id);
-      const l = localMap.get(id);
-      const s = serverMap.get(id);
-      const lStr = l ? JSON.stringify(l) : undefined;
-      const sStr = s ? JSON.stringify(s) : undefined;
-
-      if (lStr === sStr) {
-        if (s) nextList.push(s);
-      } else if (base && lStr === bStr) {
-        if (s) nextList.push(s);
-      } else if (base && sStr === bStr) {
-        if (l) nextList.push(l);
-      } else if (!s && l && !baseMap.has(id)) {
-        nextList.push(l);
-      } else if (!l && s && !baseMap.has(id)) {
-        nextList.push(s);
-      } else {
-        // Genuine concurrent edit on same record — pick newer timestamp but flag conflict
-        if (l && s) {
-          conflictedCollections.push(String(key));
-          nextList.push(timestampOf(l) >= timestampOf(s) ? l : s);
-        } else if (s) {
-          nextList.push(s);
-        } else if (l) {
-          nextList.push(l);
-        }
-      }
-    }
-    (merged as unknown as Record<string, unknown>)[key] = nextList;
+    (merged as unknown as Record<string, unknown>)[key] = mergeArrayById(
+      baseArr,
+      localArr,
+      serverArr,
+      String(key),
+      conflictedCollections,
+    );
   }
 
-  // Always preserve server-authoritative approvals
+  merged.company = mergeValueThreeWay(
+    base?.company,
+    local.company,
+    server.company,
+    'company',
+    conflictedCollections,
+  );
+
+  merged.auditLog = mergeAppendOnlyById(server.auditLog, local.auditLog, 'desc', 200);
+
+  const mergedPermissions = mergeValueThreeWay(
+    base?.ai.permissions,
+    local.ai.permissions,
+    server.ai.permissions,
+    'ai.permissions',
+    conflictedCollections,
+  );
+  const mergedCommMode = mergeValueThreeWay(
+    base?.ai.communicationMode,
+    local.ai.communicationMode,
+    server.ai.communicationMode,
+    'ai.communicationMode',
+    conflictedCollections,
+  );
+  const mergedRules = mergeArrayById(
+    (base?.ai.workflowRules ?? []) as unknown as Array<Record<string, unknown>>,
+    local.ai.workflowRules as unknown as Array<Record<string, unknown>>,
+    server.ai.workflowRules as unknown as Array<Record<string, unknown>>,
+    'ai.workflowRules',
+    conflictedCollections,
+  ) as unknown as WorkspaceState['ai']['workflowRules'];
+
+  // Deep merge conversations & message threads cleanly
+  const convBaseMap = new Map((base?.ai.conversations ?? []).map((c) => [c.id, c]));
+  const convLocalMap = new Map(local.ai.conversations.map((c) => [c.id, c]));
+  const convServerMap = new Map(server.ai.conversations.map((c) => [c.id, c]));
+  const convIds = new Set([...convLocalMap.keys(), ...convServerMap.keys()]);
+  const mergedConversations: WorkspaceState['ai']['conversations'] = [];
+
+  for (const cid of convIds) {
+    const bConv = convBaseMap.get(cid);
+    const lConv = convLocalMap.get(cid);
+    const sConv = convServerMap.get(cid);
+    if (lConv && !sConv) {
+      if (!bConv) mergedConversations.push(lConv);
+    } else if (!lConv && sConv) {
+      if (!bConv) mergedConversations.push(sConv);
+      else mergedConversations.push(sConv);
+    } else if (lConv && sConv) {
+      const mergedMessages = mergeAppendOnlyById(sConv.messages, lConv.messages, 'asc', 200);
+      const latestConv = timestampOf(lConv as unknown as Record<string, unknown>) >=
+        timestampOf(sConv as unknown as Record<string, unknown>)
+        ? lConv
+        : sConv;
+      mergedConversations.push({
+        ...latestConv,
+        messages: mergedMessages,
+      });
+    }
+  }
+
+  // Always preserve server-authoritative approvals and clamp sensitive policy
   merged.ai = {
-    ...local.ai,
+    ...server.ai,
+    permissions: {
+      ...mergedPermissions,
+      sensitive: 'approval',
+    },
+    communicationMode: mergedCommMode,
+    workflowRules: mergedRules,
+    conversations: mergedConversations,
     approvals: server.ai.approvals,
-    workflowRules:
-      JSON.stringify(local.ai.workflowRules) === JSON.stringify(base?.ai.workflowRules)
-        ? server.ai.workflowRules
-        : local.ai.workflowRules,
+    events: mergeAppendOnlyById(server.ai.events, local.ai.events, 'desc', 100),
+    agentAuditLog: mergeAppendOnlyById(server.ai.agentAuditLog, local.ai.agentAuditLog, 'desc', 200),
+    chatHistory: mergeAppendOnlyById(server.ai.chatHistory, local.ai.chatHistory, 'asc', 40),
   };
 
   return {
@@ -240,11 +364,20 @@ export class ServerDataService implements DataService {
   }
 
   private async performSave(state: WorkspaceState, allowAutoMerge = true): Promise<void> {
+    const payloadState: WorkspaceState = this.lastConfirmedState
+      ? {
+          ...state,
+          ai: {
+            ...state.ai,
+            approvals: this.lastConfirmedState.ai.approvals,
+          },
+        }
+      : state;
     try {
       const res = await authFetch('/api/workspace', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state, expectedVersion: this.version }),
+        body: JSON.stringify({ state: payloadState, expectedVersion: this.version }),
       });
 
       if (res.status === 409) {
@@ -255,7 +388,7 @@ export class ServerDataService implements DataService {
         if (conflict.latest && allowAutoMerge) {
           const { merged, hasHardConflict } = mergeWorkspaceStates(
             this.lastConfirmedState,
-            state,
+            payloadState,
             conflict.latest.state,
           );
           this.version = conflict.latest.version;
@@ -266,7 +399,7 @@ export class ServerDataService implements DataService {
             return;
           }
           // Genuine concurrent edit on same record — surface conflict explicitly
-          writePendingQueue([{ state, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
+          writePendingQueue([{ state: payloadState, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
           this.emitSync({
             status: 'conflict',
             lastError: 'Обнаружен конфликт одновременного редактирования с сервером.',
@@ -286,7 +419,7 @@ export class ServerDataService implements DataService {
 
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        writePendingQueue([{ state, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
+        writePendingQueue([{ state: payloadState, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
         this.emitSync({
           status: 'failed',
           lastError: err.error || `Сервер отклонил сохранение (HTTP ${res.status}).`,
@@ -296,7 +429,7 @@ export class ServerDataService implements DataService {
 
       const saved = (await res.json()) as { version: number; state?: WorkspaceState; updatedAt?: string };
       this.version = saved.version;
-      this.lastConfirmedState = saved.state ?? state;
+      this.lastConfirmedState = saved.state ?? payloadState;
       writePendingQueue([]);
       this.emitSync({
         status: 'saved',
@@ -306,12 +439,106 @@ export class ServerDataService implements DataService {
         conflictServerVersion: undefined,
       });
     } catch (err) {
-      writePendingQueue([{ state, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
+      writePendingQueue([{ state: payloadState, expectedVersion: this.version, queuedAt: new Date().toISOString() }]);
       this.emitSync({
         status: 'offline',
         lastError: err instanceof Error ? err.message : 'Нет связи с сервером — изменение в очереди.',
       });
     }
+  }
+
+  async saveSystemConfig(patch: {
+    company?: WorkspaceState['company'];
+    modules?: WorkspaceState['modules'];
+    edges?: WorkspaceState['edges'];
+    permissions?: WorkspaceState['ai']['permissions'];
+  }): Promise<WorkspaceState> {
+    this.emitSync({ status: 'saving', lastError: null });
+    const exec = async (allowRetry = true): Promise<WorkspaceState> => {
+      const res = await authFetch('/api/workspace/system-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...patch, expectedVersion: this.version }),
+      });
+      if (res.status === 409) {
+        const conflict = (await res.json().catch(() => ({}))) as {
+          latest?: { version: number; state: WorkspaceState };
+          error?: string;
+        };
+        if (conflict.latest && allowRetry) {
+          this.version = conflict.latest.version;
+          this.lastConfirmedState = conflict.latest.state;
+          return exec(false);
+        }
+        throw new Error(conflict.error || 'Конфликт версий при обновлении конфигурации системы.');
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        version?: number;
+        state?: WorkspaceState;
+        updatedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.state) {
+        const msg = data.error || `Сервер отклонил изменение конфигурации (HTTP ${res.status}).`;
+        this.emitSync({ status: 'failed', lastError: msg });
+        throw new Error(msg);
+      }
+      this.version = data.version ?? this.version;
+      this.lastConfirmedState = data.state;
+      this.emitSync({
+        status: 'saved',
+        lastSavedAt: data.updatedAt ?? new Date().toISOString(),
+        lastError: null,
+      });
+      return data.state;
+    };
+    return exec(true);
+  }
+
+  async saveAutomations(patch: {
+    workflowRules?: WorkspaceState['ai']['workflowRules'];
+    communicationMode?: WorkspaceState['ai']['communicationMode'];
+  }): Promise<WorkspaceState> {
+    this.emitSync({ status: 'saving', lastError: null });
+    const exec = async (allowRetry = true): Promise<WorkspaceState> => {
+      const res = await authFetch('/api/workspace/automations', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...patch, expectedVersion: this.version }),
+      });
+      if (res.status === 409) {
+        const conflict = (await res.json().catch(() => ({}))) as {
+          latest?: { version: number; state: WorkspaceState };
+          error?: string;
+        };
+        if (conflict.latest && allowRetry) {
+          this.version = conflict.latest.version;
+          this.lastConfirmedState = conflict.latest.state;
+          return exec(false);
+        }
+        throw new Error(conflict.error || 'Конфликт версий при обновлении автоматизаций.');
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        version?: number;
+        state?: WorkspaceState;
+        updatedAt?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.state) {
+        const msg = data.error || `Сервер отклонил изменение автоматизаций (HTTP ${res.status}).`;
+        this.emitSync({ status: 'failed', lastError: msg });
+        throw new Error(msg);
+      }
+      this.version = data.version ?? this.version;
+      this.lastConfirmedState = data.state;
+      this.emitSync({
+        status: 'saved',
+        lastSavedAt: data.updatedAt ?? new Date().toISOString(),
+        lastError: null,
+      });
+      return data.state;
+    };
+    return exec(true);
   }
 
   async flushPendingQueue(): Promise<{ flushed: boolean; state?: WorkspaceState }> {

@@ -50,18 +50,43 @@ function getSmtpConfig() {
   return { host, port, secure, user, pass, from };
 }
 
+function getWhatsAppConfig() {
+  const token =
+    process.env.WHATSAPP_API_TOKEN?.trim() ||
+    process.env.WHATSAPP_TOKEN?.trim() ||
+    process.env.WHATSAPP_ACCESS_TOKEN?.trim() ||
+    '';
+  const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '';
+  if (!token || !phoneId) return null;
+  return { token, phoneId };
+}
+
 let cachedSmtpHealth: { state: ChannelConnectionState; checkedAt: number; error?: string } | null = null;
+let cachedTelegramHealth: { state: ChannelConnectionState; checkedAt: number; detail?: string; error?: string } | null = null;
+let cachedWhatsAppHealth: { state: ChannelConnectionState; checkedAt: number; detail?: string; error?: string } | null = null;
 
 export function getChannelStatuses(): ChannelAdapterStatus[] {
   const smtp = getSmtpConfig();
   const tgOk = Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim());
-  const waOk = Boolean(process.env.WHATSAPP_API_TOKEN?.trim() && process.env.WHATSAPP_PHONE_NUMBER_ID?.trim());
+  const wa = getWhatsAppConfig();
   const crmOk = Boolean(process.env.CRM_WEBHOOK_SECRET?.trim());
 
   const emailState: ChannelConnectionState = !smtp
     ? 'disconnected'
     : cachedSmtpHealth && Date.now() - cachedSmtpHealth.checkedAt < 10 * 60_000
       ? cachedSmtpHealth.state
+      : 'configured';
+
+  const tgState: ChannelConnectionState = !tgOk
+    ? 'disconnected'
+    : cachedTelegramHealth && Date.now() - cachedTelegramHealth.checkedAt < 10 * 60_000
+      ? cachedTelegramHealth.state
+      : 'configured';
+
+  const waState: ChannelConnectionState = !wa
+    ? 'disconnected'
+    : cachedWhatsAppHealth && Date.now() - cachedWhatsAppHealth.checkedAt < 10 * 60_000
+      ? cachedWhatsAppHealth.state
       : 'configured';
 
   return [
@@ -83,23 +108,33 @@ export function getChannelStatuses(): ChannelAdapterStatus[] {
       id: 'telegram',
       name: 'Telegram Bot API',
       configured: tgOk,
-      state: tgOk ? 'configured' : 'disconnected',
-      details: tgOk
-        ? process.env.TELEGRAM_WEBHOOK_SECRET?.trim()
-          ? 'Токен бота и секрет webhook заданы'
-          : 'Токен бота задан (TELEGRAM_WEBHOOK_SECRET не задан — входящий webhook заблокирован)'
-        : 'Не задан TELEGRAM_BOT_TOKEN',
+      state: tgState,
+      details: !tgOk
+        ? 'Не задан TELEGRAM_BOT_TOKEN'
+        : tgState === 'connected' && cachedTelegramHealth?.detail
+          ? cachedTelegramHealth.detail
+          : tgState === 'error'
+            ? `Ошибка Telegram API: ${cachedTelegramHealth?.error || 'проверьте токен'}`
+            : process.env.TELEGRAM_WEBHOOK_SECRET?.trim()
+              ? 'Токен бота и секрет webhook заданы (живой getMe ещё не выполнен)'
+              : 'Токен бота задан (TELEGRAM_WEBHOOK_SECRET не задан — входящий webhook заблокирован)',
+      lastError: tgState === 'error' ? cachedTelegramHealth?.error : undefined,
     },
     {
       id: 'whatsapp',
       name: 'WhatsApp Business Cloud API',
-      configured: waOk,
-      state: waOk ? 'configured' : 'disconnected',
-      details: waOk
-        ? process.env.WHATSAPP_APP_SECRET?.trim()
-          ? 'Токен, Phone ID и App Secret заданы'
-          : 'Токен и Phone ID заданы (WHATSAPP_APP_SECRET не задан — входящий webhook заблокирован)'
-        : 'Не заданы WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID',
+      configured: Boolean(wa),
+      state: waState,
+      details: !wa
+        ? 'Не заданы WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID'
+        : waState === 'connected' && cachedWhatsAppHealth?.detail
+          ? cachedWhatsAppHealth.detail
+          : waState === 'error'
+            ? `Ошибка WhatsApp Cloud API: ${cachedWhatsAppHealth?.error || 'проверьте токен и Phone ID'}`
+            : process.env.WHATSAPP_APP_SECRET?.trim()
+              ? 'Токен, Phone ID и App Secret заданы (проверка Graph API ещё не выполнена)'
+              : 'Токен и Phone ID заданы (WHATSAPP_APP_SECRET не задан — входящий webhook заблокирован)',
+      lastError: waState === 'error' ? cachedWhatsAppHealth?.error : undefined,
     },
     {
       id: 'crm_webhook',
@@ -320,6 +355,113 @@ export async function verifySmtpConnection(): Promise<{ ok: boolean; state: Chan
   }
 }
 
+export async function verifyTelegramConnection(
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; state: ChannelConnectionState; detail: string }> {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) {
+    cachedTelegramHealth = { state: 'disconnected', checkedAt: Date.now() };
+    return { ok: false, state: 'disconnected', detail: 'Telegram Bot API не настроен (TELEGRAM_BOT_TOKEN).' };
+  }
+  try {
+    const res = await fetchFn(`https://api.telegram.org/bot${token}/getMe`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: { username?: string };
+      description?: string;
+    };
+    if (!res.ok || !json.ok) {
+      const msg = json.description || `Telegram HTTP ${res.status}`;
+      cachedTelegramHealth = { state: 'error', checkedAt: Date.now(), error: msg };
+      return { ok: false, state: 'error', detail: msg };
+    }
+    const detail = `Telegram Bot API подключён (@${json.result?.username || 'bot'}).`;
+    cachedTelegramHealth = { state: 'connected', checkedAt: Date.now(), detail };
+    return { ok: true, state: 'connected', detail };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Сбой сети при проверке Telegram API.';
+    cachedTelegramHealth = { state: 'error', checkedAt: Date.now(), error: msg };
+    return { ok: false, state: 'error', detail: msg };
+  }
+}
+
+export async function verifyWhatsAppConnection(
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; state: ChannelConnectionState; detail: string }> {
+  const wa = getWhatsAppConfig();
+  if (!wa) {
+    cachedWhatsAppHealth = { state: 'disconnected', checkedAt: Date.now() };
+    return {
+      ok: false,
+      state: 'disconnected',
+      detail: 'WhatsApp Cloud API не настроен (WHATSAPP_API_TOKEN / WHATSAPP_PHONE_NUMBER_ID).',
+    };
+  }
+  try {
+    const res = await fetchFn(
+      `https://graph.facebook.com/v20.0/${wa.phoneId}?fields=id,display_phone_number`,
+      {
+        headers: { Authorization: `Bearer ${wa.token}` },
+        signal: AbortSignal.timeout(8_000),
+      },
+    );
+    const json = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      display_phone_number?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      const msg = json.error?.message || `WhatsApp Graph API HTTP ${res.status}`;
+      cachedWhatsAppHealth = { state: 'error', checkedAt: Date.now(), error: msg };
+      return { ok: false, state: 'error', detail: msg };
+    }
+    const detail = `WhatsApp Cloud API подключён (${json.display_phone_number || json.id || wa.phoneId}).`;
+    cachedWhatsAppHealth = { state: 'connected', checkedAt: Date.now(), detail };
+    return { ok: true, state: 'connected', detail };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Сбой сети при проверке WhatsApp API.';
+    cachedWhatsAppHealth = { state: 'error', checkedAt: Date.now(), error: msg };
+    return { ok: false, state: 'error', detail: msg };
+  }
+}
+
+export async function verifyChannelConnections(
+  channel?: ChannelId,
+  fetchFn: typeof fetch = fetch,
+): Promise<{
+  checkedAt: string;
+  results: Record<ChannelId, { ok: boolean; state: ChannelConnectionState; detail: string }>;
+  channels: ChannelAdapterStatus[];
+}> {
+  const results = {} as Record<ChannelId, { ok: boolean; state: ChannelConnectionState; detail: string }>;
+  if (!channel || channel === 'email') {
+    results.email = await verifySmtpConnection();
+  }
+  if (!channel || channel === 'telegram') {
+    results.telegram = await verifyTelegramConnection(fetchFn);
+  }
+  if (!channel || channel === 'whatsapp') {
+    results.whatsapp = await verifyWhatsAppConnection(fetchFn);
+  }
+  if (!channel || channel === 'crm_webhook') {
+    const crmOk = Boolean(process.env.CRM_WEBHOOK_SECRET?.trim());
+    results.crm_webhook = {
+      ok: crmOk,
+      state: crmOk ? 'configured' : 'disconnected',
+      detail: crmOk
+        ? 'Секрет CRM_WEBHOOK_SECRET задан (входящий HMAC-SHA256 активен).'
+        : 'CRM_WEBHOOK_SECRET не задан.',
+    };
+  }
+  return {
+    checkedAt: new Date().toISOString(),
+    results,
+    channels: getChannelStatuses(),
+  };
+}
+
 export async function sendEmailSmtp(params: {
   recipient: string;
   subject?: string;
@@ -378,12 +520,15 @@ export async function sendEmailSmtp(params: {
   }
 }
 
-export async function sendExternalMessage(params: {
-  channel: ChannelId;
-  recipient: string;
-  subject?: string;
-  text: string;
-}): Promise<ChannelSendResult> {
+export async function sendExternalMessage(
+  params: {
+    channel: ChannelId;
+    recipient: string;
+    subject?: string;
+    text: string;
+  },
+  fetchFn: typeof fetch = fetch,
+): Promise<ChannelSendResult> {
   if (params.channel === 'email') {
     return sendEmailSmtp(params);
   }
@@ -399,10 +544,11 @@ export async function sendExternalMessage(params: {
       };
     }
     try {
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ chat_id: params.recipient, text: params.text }),
+        signal: AbortSignal.timeout(8_000),
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -437,9 +583,8 @@ export async function sendExternalMessage(params: {
   }
 
   if (params.channel === 'whatsapp') {
-    const token = process.env.WHATSAPP_API_TOKEN?.trim();
-    const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
-    if (!token || !phoneId) {
+    const wa = getWhatsAppConfig();
+    if (!wa) {
       return {
         delivered: false,
         providerConfigured: false,
@@ -448,10 +593,10 @@ export async function sendExternalMessage(params: {
       };
     }
     try {
-      const res = await fetch(`https://graph.facebook.com/v20.0/${phoneId}/messages`, {
+      const res = await fetchFn(`https://graph.facebook.com/v20.0/${wa.phoneId}/messages`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${wa.token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -460,6 +605,7 @@ export async function sendExternalMessage(params: {
           type: 'text',
           text: { body: params.text },
         }),
+        signal: AbortSignal.timeout(8_000),
       });
       const json = (await res.json().catch(() => ({}))) as {
         messages?: Array<{ id?: string }>;

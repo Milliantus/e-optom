@@ -378,9 +378,12 @@ export interface IntegrationHealthResponse {
     warning?: string;
   };
   executionEngine?: {
-    mode: 'local_in_process_worker' | 'external_queue_configured';
+    mode: 'local_in_process_worker' | 'external_queue_configured' | 'cloud_tasks' | 'pubsub';
     durableExternalQueue: boolean;
     providerLabel: string;
+    state?: 'connected' | 'configured' | 'disconnected' | 'error';
+    reachable?: boolean;
+    details?: string;
     warning?: string;
   };
   channels: Array<{

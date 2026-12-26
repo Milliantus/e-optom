@@ -16,6 +16,7 @@ import { DEFAULT_MODULES } from './data/seedData';
 import {
   askCompanyAi,
   createCompanyMemory,
+  createServerApproval,
   createWorkspaceBackup,
   decideServerApproval,
   deleteCompanyMemory,
@@ -227,24 +228,34 @@ export default function App() {
     });
   }, []);
 
-  // Central event-bus subscription: routes business events through local workflow engine AND server persistent queue
+  // Central event-bus subscription: route events to server persistent queue when remote-connected, avoiding privileged client mutations
   useEffect(() => {
     return companyEventBus.subscribe('*', (event: CompanyEvent) => {
+      if (serverDataService.info.isRemoteConnected) {
+        void ingestServerEvent({
+          type: event.type,
+          severity: event.severity,
+          title: event.title,
+          description: event.description,
+          moduleId: event.moduleId,
+          entityId: event.entityId,
+          responsibleEmployeeId: event.responsibleEmployeeId,
+          idempotencyKey: `ui-evt:${event.id}`,
+          processNow: true,
+        })
+          .then(async () => {
+            const reloaded = await serverDataService.loadWorkspace().catch(() => null);
+            if (reloaded) setState(reloaded);
+            await refreshOps();
+          })
+          .catch(() => {
+            // Non-admin roles or offline: keep UI operational without mutating restricted workspace fields
+          });
+        return;
+      }
       commitState((prev) => mergeWorkflowResult(prev, processCompanyEvent(prev, event)));
-      void ingestServerEvent({
-        type: event.type,
-        severity: event.severity,
-        title: event.title,
-        description: event.description,
-        moduleId: event.moduleId,
-        entityId: event.entityId,
-        responsibleEmployeeId: event.responsibleEmployeeId,
-        idempotencyKey: `ui-evt:${event.id}`,
-      }).catch(() => {
-        // Offline fallback — event already handled locally
-      });
     });
-  }, [commitState]);
+  }, [commitState, refreshOps]);
 
   const handleOpenModule = useCallback((moduleId: ModuleId) => {
     if (moduleId === 'company') {
@@ -281,48 +292,84 @@ export default function App() {
 
   const handleMoveNode = useCallback(
     (nodeId: ModuleId, x: number, y: number) => {
-      commitState((prev) => ({
-        ...prev,
-        modules: prev.modules.map((m) => (m.id === nodeId ? { ...m, x, y } : m)),
-      }));
+      if (!state) return;
+      const nextModules = state.modules.map((m) => (m.id === nodeId ? { ...m, x, y } : m));
+      setState((prev) => (prev ? { ...prev, modules: nextModules } : prev));
+      if (serverDataService.info.isRemoteConnected) {
+        void serverDataService
+          .saveSystemConfig({ modules: nextModules })
+          .then((saved) => setState(saved))
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Нет прав на изменение конфигурации карты.');
+          });
+      } else {
+        commitState((prev) => ({ ...prev, modules: nextModules }));
+      }
     },
-    [commitState],
+    [state, commitState, showToast],
   );
 
   const handleResetLayout = useCallback(() => {
+    if (!state) return;
     const defaultPos = new Map(DEFAULT_MODULES.map((m) => [m.id, { x: m.x, y: m.y }]));
-    commitState((prev) => ({
-      ...prev,
-      modules: prev.modules.map((m) => {
-        const pos = defaultPos.get(m.id);
-        return pos ? { ...m, x: pos.x, y: pos.y } : m;
-      }),
-    }));
+    const nextModules = state.modules.map((m) => {
+      const pos = defaultPos.get(m.id);
+      return pos ? { ...m, x: pos.x, y: pos.y } : m;
+    });
+    if (serverDataService.info.isRemoteConnected) {
+      void serverDataService
+        .saveSystemConfig({ modules: nextModules })
+        .then((saved) => {
+          setState(saved);
+          showToast('Расположение узлов сброшено.');
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : 'Нет прав на сброс расположения модулей.');
+        });
+      return;
+    }
+    commitState((prev) => ({ ...prev, modules: nextModules }));
     showToast('Расположение узлов сброшено.');
-  }, [commitState, showToast]);
+  }, [state, commitState, showToast]);
 
   const handleCreateModule = useCallback(
     (node: ModuleNodeDefinition, connectToId: ModuleId, edgeLabel: string) => {
+      if (!state) return;
+      const nextModules = [...state.modules, node];
+      const nextEdges = [
+        ...state.edges,
+        {
+          id: generateId('edge'),
+          from: connectToId,
+          to: node.id,
+          label: edgeLabel,
+          kind: 'process' as const,
+        },
+        {
+          id: generateId('hub'),
+          from: 'company' as ModuleId,
+          to: node.id,
+          label: node.shortName,
+          kind: 'hub' as const,
+        },
+      ];
+      if (serverDataService.info.isRemoteConnected) {
+        void serverDataService
+          .saveSystemConfig({ modules: nextModules, edges: nextEdges })
+          .then((saved) => {
+            setState(saved);
+            void refreshOps();
+            showToast(`Модуль «${node.name}» добавлен на карту.`);
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Нет прав на добавление модуля.');
+          });
+        return;
+      }
       commitState((prev) => ({
         ...prev,
-        modules: [...prev.modules, node],
-        edges: [
-          ...prev.edges,
-          {
-            id: generateId('edge'),
-            from: connectToId,
-            to: node.id,
-            label: edgeLabel,
-            kind: 'process',
-          },
-          {
-            id: generateId('hub'),
-            from: 'company',
-            to: node.id,
-            label: node.shortName,
-            kind: 'hub',
-          },
-        ],
+        modules: nextModules,
+        edges: nextEdges,
         auditLog: appendAudit(prev, {
           moduleId: node.id,
           entityId: node.id,
@@ -333,7 +380,7 @@ export default function App() {
       }));
       showToast(`Модуль «${node.name}» добавлен на карту.`);
     },
-    [commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleEntitySubmit = useCallback(
@@ -729,35 +776,46 @@ export default function App() {
 
   const handleQueueProposedAction = useCallback(
     (action: AiProposedActionDto) => {
-      commitState((prev) => {
-        const decision = checkPermission(prev.ai.permissions, action.permissionLevel);
-        const now = new Date().toISOString();
-        if (decision === 'denied') {
-          showToast(`Действие заблокировано политикой прав (${action.permissionLevel}).`);
-          return {
-            ...prev,
-            ai: {
-              ...prev.ai,
-              agentAuditLog: [
-                {
-                  id: generateId('a-aud'),
-                  timestamp: now,
-                  trigger: 'Company AI диалог',
-                  contextSummary: action.title,
-                  reasoningSummary: `Политика запрещает уровень ${action.permissionLevel}.`,
-                  actionPerformed: action.title,
-                  executionResult: 'Отклонено политикой прав',
-                  approvalStatus: 'rejected' as const,
-                  permissionLevel: action.permissionLevel,
-                  moduleId: action.moduleId,
-                  entityId: action.targetEntityId,
-                },
-                ...prev.ai.agentAuditLog,
-              ].slice(0, 200),
-            },
-          };
-        }
+      if (!state) return;
+      const decision = checkPermission(state.ai.permissions, action.permissionLevel);
+      if (decision === 'denied') {
+        showToast(`Действие заблокировано политикой прав (${action.permissionLevel}).`);
+        return;
+      }
 
+      if (serverDataService.info.isRemoteConnected) {
+        void (async () => {
+          try {
+            await createServerApproval({
+              source: 'chat',
+              trigger: 'Предложение Company AI',
+              actionType: action.actionType,
+              permissionLevel: action.permissionLevel,
+              title: action.title,
+              description: action.description,
+              reasoning: action.reasoning,
+              moduleId: action.moduleId,
+              targetEntityId: action.targetEntityId,
+              payload: {
+                title: action.payloadTitle ?? action.title,
+                priority: action.payloadPriority ?? 'medium',
+                value: action.payloadValue,
+                assigneeId: state.employees.find((e) => e.status === 'active')?.id,
+              },
+            });
+            const reloaded = await serverDataService.loadWorkspace();
+            setState(reloaded);
+            await refreshOps();
+            showToast('Действие добавлено в серверную очередь одобрений.');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Не удалось создать запрос одобрения.');
+          }
+        })();
+        return;
+      }
+
+      commitState((prev) => {
+        const now = new Date().toISOString();
         const aprId = generateId('apr');
         showToast('Действие добавлено в очередь одобрений.');
         return {
@@ -808,7 +866,7 @@ export default function App() {
         };
       });
     },
-    [commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleApproveAction = useCallback(
@@ -1067,50 +1125,85 @@ export default function App() {
 
   const handleToggleRule = useCallback(
     (ruleId: string, field: 'enabled' | 'autoRunLowRisk', value: boolean) => {
+      if (!state) return;
+      const nextRules = state.ai.workflowRules.map((r) =>
+        r.id === ruleId ? { ...r, [field]: value } : r,
+      );
+      if (serverDataService.info.isRemoteConnected) {
+        void serverDataService
+          .saveAutomations({ workflowRules: nextRules })
+          .then((saved) => {
+            setState(saved);
+            void refreshOps();
+            showToast('Настройка правила обновлена.');
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Нет прав на изменение правил автоматизации.');
+          });
+        return;
+      }
       commitState((prev) => ({
         ...prev,
-        ai: {
-          ...prev.ai,
-          workflowRules: prev.ai.workflowRules.map((r) =>
-            r.id === ruleId ? { ...r, [field]: value } : r,
-          ),
-        },
+        ai: { ...prev.ai, workflowRules: nextRules },
       }));
       showToast('Настройка правила обновлена.');
     },
-    [commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleUpdatePermission = useCallback(
     (level: PermissionLevel, decision: PermissionDecision) => {
+      if (!state) return;
       if (level === 'sensitive' && decision === 'auto') return;
+      const nextPermissions = {
+        ...state.ai.permissions,
+        [level]: decision,
+        sensitive: 'approval' as const,
+      };
+      if (serverDataService.info.isRemoteConnected) {
+        void serverDataService
+          .saveSystemConfig({ permissions: nextPermissions })
+          .then((saved) => {
+            setState(saved);
+            void refreshOps();
+            showToast(`Политика доступа обновлена: ${level} → ${decision}.`);
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Нет прав на изменение политики AI.');
+          });
+        return;
+      }
       commitState((prev) => ({
         ...prev,
-        ai: {
-          ...prev.ai,
-          permissions: {
-            ...prev.ai.permissions,
-            [level]: decision,
-          },
-        },
+        ai: { ...prev.ai, permissions: nextPermissions },
       }));
       showToast(`Политика доступа обновлена: ${level} → ${decision}.`);
     },
-    [commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleUpdateCommMode = useCallback(
     (mode: CommunicationMode) => {
+      if (serverDataService.info.isRemoteConnected) {
+        void serverDataService
+          .saveAutomations({ communicationMode: mode })
+          .then((saved) => {
+            setState(saved);
+            void refreshOps();
+            showToast('Режим AI-коммуникаций обновлён.');
+          })
+          .catch((err) => {
+            showToast(err instanceof Error ? err.message : 'Нет прав на изменение режима коммуникаций.');
+          });
+        return;
+      }
       commitState((prev) => ({
         ...prev,
-        ai: {
-          ...prev.ai,
-          communicationMode: mode,
-        },
+        ai: { ...prev.ai, communicationMode: mode },
       }));
       showToast('Режим AI-коммуникаций обновлён.');
     },
-    [commitState, showToast],
+    [commitState, refreshOps, showToast],
   );
 
   const handleGenerateDraft = useCallback(
@@ -1133,90 +1226,156 @@ export default function App() {
           })),
         });
         const now = new Date().toISOString();
-        commitState((prev) => {
-          const client = prev.clients.find((c) => c.id === conv.clientId);
-          return {
-            ...prev,
-            ai: {
-              ...prev.ai,
-              conversations: prev.ai.conversations.map((c) => {
-                if (c.id !== conversationId) return c;
-                return {
-                  ...c,
-                  status: res.shouldEscalate ? 'escalated' : 'waiting_approval',
-                  updatedAt: now,
-                  messages: [
-                    ...c.messages.map((m) =>
-                      m.id === lastInbound.id
-                        ? {
-                            ...m,
-                            aiIntent: res.intent,
-                            aiUrgency: res.urgency,
-                            aiSentiment: res.sentiment,
-                            escalated: res.shouldEscalate,
-                            escalationReason: res.escalationReason,
-                            status: res.shouldEscalate ? ('escalated' as const) : ('draft_ready' as const),
-                          }
-                        : m,
-                    ),
-                    {
-                      id: generateId('msg'),
-                      direction: 'outbound_draft' as const,
-                      channel: c.channel,
-                      authorName: 'Company AI (черновик)',
-                      text: res.draftReply,
-                      timestamp: now,
-                      aiReasoning: res.reasoning,
-                      escalated: res.shouldEscalate,
-                      escalationReason: res.escalationReason,
-                      status: 'draft_ready' as const,
-                    },
-                  ],
-                };
-              }),
-              approvals: [
+        const client = state.clients.find((c) => c.id === conv.clientId);
+
+        if (serverDataService.info.isRemoteConnected) {
+          const updatedConvs = state.ai.conversations.map((c) => {
+            if (c.id !== conversationId) return c;
+            return {
+              ...c,
+              status: res.shouldEscalate ? ('escalated' as const) : ('waiting_approval' as const),
+              updatedAt: now,
+              messages: [
+                ...c.messages.map((m) =>
+                  m.id === lastInbound.id
+                    ? {
+                        ...m,
+                        aiIntent: res.intent,
+                        aiUrgency: res.urgency,
+                        aiSentiment: res.sentiment,
+                        escalated: res.shouldEscalate,
+                        escalationReason: res.escalationReason,
+                        status: res.shouldEscalate ? ('escalated' as const) : ('draft_ready' as const),
+                      }
+                    : m,
+                ),
                 {
-                  id: generateId('apr'),
-                  createdAt: now,
-                  updatedAt: now,
-                  source: 'communication',
-                  trigger: `new_message · ${client?.name ?? conv.subject}`,
-                  actionType: 'draft_reply',
-                  permissionLevel: 'external_message',
-                  title: `Согласовать ответ клиенту ${client?.name ?? ''}`.trim(),
-                  description: res.shouldEscalate
-                    ? `Эскалация: ${res.escalationReason}. Внешний канал не подключён — одобрение сохранит ответ в CRM.`
-                    : 'Подготовлен черновик по реальным данным CRM. Одобрение сохранит ответ локально.',
-                  reasoning: res.reasoning,
-                  moduleId: 'clients',
-                  targetEntityId: conv.clientId,
-                  payload: {
-                    conversationId,
-                    draftReply: res.draftReply,
-                  },
-                  status: 'pending',
-                },
-                ...prev.ai.approvals,
-              ],
-              agentAuditLog: [
-                {
-                  id: generateId('a-aud'),
+                  id: generateId('msg'),
+                  direction: 'outbound_draft' as const,
+                  channel: c.channel,
+                  authorName: 'Company AI (черновик)',
+                  text: res.draftReply,
                   timestamp: now,
-                  trigger: `draft_reply · ${client?.name ?? conv.subject}`,
-                  contextSummary: lastInbound.text.slice(0, 120),
-                  reasoningSummary: res.reasoning,
-                  actionPerformed: 'Подготовлен черновик ответа (без внешней отправки)',
-                  executionResult: res.shouldEscalate ? 'Помечено к эскалации' : 'Добавлено в очередь одобрений',
-                  approvalStatus: 'pending' as const,
-                  permissionLevel: 'draft' as const,
-                  moduleId: 'clients',
-                  entityId: conv.clientId,
+                  aiReasoning: res.reasoning,
+                  escalated: res.shouldEscalate,
+                  escalationReason: res.escalationReason,
+                  status: 'draft_ready' as const,
                 },
-                ...prev.ai.agentAuditLog,
-              ].slice(0, 200),
+              ],
+            };
+          });
+          await serverDataService.saveWorkspace({
+            ...state,
+            ai: {
+              ...state.ai,
+              conversations: updatedConvs,
             },
-          };
-        });
+          });
+          await createServerApproval({
+            source: 'communication',
+            trigger: `new_message · ${client?.name ?? conv.subject}`,
+            actionType: 'draft_reply',
+            permissionLevel: 'external_message',
+            title: `Согласовать ответ клиенту ${client?.name ?? ''}`.trim(),
+            description: res.shouldEscalate
+              ? `Эскалация: ${res.escalationReason}.`
+              : 'Подготовлен черновик по реальным данным CRM.',
+            reasoning: res.reasoning,
+            moduleId: 'clients',
+            targetEntityId: conv.clientId,
+            payload: {
+              conversationId,
+              draftReply: res.draftReply,
+            },
+          });
+          const reloaded = await serverDataService.loadWorkspace();
+          setState(reloaded);
+          await refreshOps();
+          showToast('Черновик ответа подготовлен и передан в серверную очередь одобрений.');
+          return;
+        }
+
+        commitState((prev) => ({
+          ...prev,
+          ai: {
+            ...prev.ai,
+            conversations: prev.ai.conversations.map((c) => {
+              if (c.id !== conversationId) return c;
+              return {
+                ...c,
+                status: res.shouldEscalate ? 'escalated' : 'waiting_approval',
+                updatedAt: now,
+                messages: [
+                  ...c.messages.map((m) =>
+                    m.id === lastInbound.id
+                      ? {
+                          ...m,
+                          aiIntent: res.intent,
+                          aiUrgency: res.urgency,
+                          aiSentiment: res.sentiment,
+                          escalated: res.shouldEscalate,
+                          escalationReason: res.escalationReason,
+                          status: res.shouldEscalate ? ('escalated' as const) : ('draft_ready' as const),
+                        }
+                      : m,
+                  ),
+                  {
+                    id: generateId('msg'),
+                    direction: 'outbound_draft' as const,
+                    channel: c.channel,
+                    authorName: 'Company AI (черновик)',
+                    text: res.draftReply,
+                    timestamp: now,
+                    aiReasoning: res.reasoning,
+                    escalated: res.shouldEscalate,
+                    escalationReason: res.escalationReason,
+                    status: 'draft_ready' as const,
+                  },
+                ],
+              };
+            }),
+            approvals: [
+              {
+                id: generateId('apr'),
+                createdAt: now,
+                updatedAt: now,
+                source: 'communication',
+                trigger: `new_message · ${client?.name ?? conv.subject}`,
+                actionType: 'draft_reply',
+                permissionLevel: 'external_message',
+                title: `Согласовать ответ клиенту ${client?.name ?? ''}`.trim(),
+                description: res.shouldEscalate
+                  ? `Эскалация: ${res.escalationReason}. Внешний канал не подключён — одобрение сохранит ответ в CRM.`
+                  : 'Подготовлен черновик по реальным данным CRM. Одобрение сохранит ответ локально.',
+                reasoning: res.reasoning,
+                moduleId: 'clients',
+                targetEntityId: conv.clientId,
+                payload: {
+                  conversationId,
+                  draftReply: res.draftReply,
+                },
+                status: 'pending',
+              },
+              ...prev.ai.approvals,
+            ],
+            agentAuditLog: [
+              {
+                id: generateId('a-aud'),
+                timestamp: now,
+                trigger: `draft_reply · ${client?.name ?? conv.subject}`,
+                contextSummary: lastInbound.text.slice(0, 120),
+                reasoningSummary: res.reasoning,
+                actionPerformed: 'Подготовлен черновик ответа (без внешней отправки)',
+                executionResult: res.shouldEscalate ? 'Помечено к эскалации' : 'Добавлено в очередь одобрений',
+                approvalStatus: 'pending' as const,
+                permissionLevel: 'draft' as const,
+                moduleId: 'clients',
+                entityId: conv.clientId,
+              },
+              ...prev.ai.agentAuditLog,
+            ].slice(0, 200),
+          },
+        }));
         showToast('Черновик ответа подготовлен и передан на одобрение.');
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Ошибка генерации черновика.');
@@ -1224,7 +1383,7 @@ export default function App() {
         setDraftingConversationId(null);
       }
     },
-    [state, commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleAddIncomingMessage = useCallback(
@@ -1292,6 +1451,31 @@ export default function App() {
 
   const handleApproveDraftLocal = useCallback(
     (conversationId: string, createFollowUp: boolean) => {
+      if (serverDataService.info.isRemoteConnected && state) {
+        const pendingApr = state.ai.approvals.find(
+          (a) => a.status === 'pending' && a.payload?.conversationId === conversationId,
+        );
+        if (pendingApr) {
+          void (async () => {
+            try {
+              const resp = await decideServerApproval(pendingApr.id, 'approve');
+              if (resp.workspace?.state) {
+                setState(resp.workspace.state);
+              } else {
+                setState(await serverDataService.loadWorkspace());
+              }
+              await refreshOps();
+              showToast(
+                String(resp.result?.summary || resp.result?.message || 'Ответ утверждён через серверное одобрение.'),
+              );
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : 'Ошибка утверждения ответа.');
+            }
+          })();
+          return;
+        }
+      }
+
       commitState((prev) => {
         const conv = prev.ai.conversations.find((c) => c.id === conversationId);
         const draft = conv ? [...conv.messages].reverse().find((m) => m.direction === 'outbound_draft') : undefined;
@@ -1361,16 +1545,6 @@ export default function App() {
                   }
                 : c,
             ),
-            approvals: prev.ai.approvals.map((a) =>
-              a.status === 'pending' && a.payload?.conversationId === conversationId
-                ? {
-                    ...a,
-                    status: 'approved',
-                    updatedAt: now,
-                    resultMessage: 'Утверждено и сохранено в CRM (без внешней отправки).',
-                  }
-                : a,
-            ),
             agentAuditLog: [
               {
                 id: generateId('a-aud'),
@@ -1394,7 +1568,7 @@ export default function App() {
       });
       showToast('Ответ сохранён в истории CRM (внешняя отправка не выполнялась).');
     },
-    [commitState, showToast],
+    [state, commitState, refreshOps, showToast],
   );
 
   const handleCreateMemory = useCallback(

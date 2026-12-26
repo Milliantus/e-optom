@@ -125,14 +125,14 @@ test('Scenario B: production delay event -> worker creates approval -> executing
   db.close();
 });
 
-test('Scenario C: scheduled scan detects inactive deal and repeated scans do not create duplicates', () => {
+test('Scenario C: scheduled scan detects inactive deal and repeated scans do not create duplicates', async () => {
   const db = createTestDb();
   const worker = new EventWorker(db);
 
-  const first = worker.runScheduledScan(DEFAULT_WORKSPACE_ID, '2026-12-26T12:00:00Z');
+  const first = await worker.runScheduledScan(DEFAULT_WORKSPACE_ID, '2026-12-26T12:00:00Z');
   assert.ok(first.enqueued > 0);
 
-  const second = worker.runScheduledScan(DEFAULT_WORKSPACE_ID, '2026-12-26T12:05:00Z');
+  const second = await worker.runScheduledScan(DEFAULT_WORKSPACE_ID, '2026-12-26T12:05:00Z');
   assert.equal(second.enqueued, 0, 'repeated scan on same day must deduplicate all alerts');
   assert.ok(second.deduplicated >= first.enqueued);
   db.close();

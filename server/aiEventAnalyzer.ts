@@ -1,5 +1,6 @@
 import type { GoogleGenAI } from '@google/genai';
-import type { CompanyDatabase, PersistentEventRecord } from './db.ts';
+import type { PersistentEventRecord } from './db.ts';
+import type { CompanyStorage } from './database/storage.ts';
 import { classifyTextDeterministic } from './agentTools.ts';
 
 export interface EventAnalysisResult {
@@ -67,11 +68,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-export function gatherEventCrossModuleContext(
-  db: CompanyDatabase,
+export async function gatherEventCrossModuleContext(
+  db: CompanyStorage,
   event: PersistentEventRecord,
-): { contextObj: Record<string, unknown>; evidenceUsed: string[] } {
-  const ws = db.getWorkspace(event.workspaceId).state;
+): Promise<{ contextObj: Record<string, unknown>; evidenceUsed: string[] }> {
+  const ws = (await db.getWorkspace(event.workspaceId)).state;
   const evidenceUsed: string[] = [];
   const related: Record<string, unknown> = { moduleId: event.moduleId };
 
@@ -117,7 +118,7 @@ export function gatherEventCrossModuleContext(
     }
   }
 
-  const relevantMemory = db.retrieveRelevantMemory(`${event.title} ${event.description}`, event.workspaceId, 4);
+  const relevantMemory = await db.retrieveRelevantMemory(`${event.title} ${event.description}`, event.workspaceId, 4);
   if (relevantMemory.length > 0) {
     related.companyMemory = relevantMemory.map((m) => ({
       kind: m.kind,
@@ -146,7 +147,7 @@ export function shouldUseGeminiForEvent(event: PersistentEventRecord): boolean {
  *   when a client is provided and timeout budget permits, with explicit fallback & uncertainty flags.
  */
 export async function analyzeEventWithAi(params: {
-  db: CompanyDatabase;
+  db: CompanyStorage;
   event: PersistentEventRecord;
   aiClient: GoogleGenAI | null;
   modelName?: string;
@@ -154,7 +155,7 @@ export async function analyzeEventWithAi(params: {
   forceDeterministic?: boolean;
 }): Promise<EventAnalysisResult> {
   const { db, event, aiClient, modelName = process.env.GEMINI_MODEL || 'gemini-helium', timeoutMs = 45_000 } = params;
-  const { contextObj, evidenceUsed } = gatherEventCrossModuleContext(db, event);
+  const { contextObj, evidenceUsed } = await gatherEventCrossModuleContext(db, event);
   const det = classifyTextDeterministic(`${event.title} ${event.description}`);
 
   const deterministicFallback = (note?: string): EventAnalysisResult => {
