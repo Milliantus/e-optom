@@ -228,7 +228,7 @@ function validateWorkspaceMutationPermissions(
   currentState: WorkspaceState,
   nextStateRaw: unknown,
 ): { allowed: true; nextState: WorkspaceState } | { allowed: false; code: string; section: string; reason: string } {
-  if (!nextStateRaw || typeof nextStateRaw !== 'object') {
+  if (!nextStateRaw || typeof nextStateRaw !== 'object' || Array.isArray(nextStateRaw)) {
     return {
       allowed: false,
       code: 'INVALID_WORKSPACE_PAYLOAD',
@@ -236,6 +236,48 @@ function validateWorkspaceMutationPermissions(
       reason: 'Некорректное тело рабочей области.',
     };
   }
+
+  const nextObj = nextStateRaw as Record<string, unknown>;
+  const allowedRootKeys = new Set([
+    'version',
+    'company',
+    'modules',
+    'edges',
+    'deals',
+    'clients',
+    'marketingChannels',
+    'products',
+    'orders',
+    'productionJobs',
+    'transactions',
+    'tasks',
+    'documents',
+    'customItems',
+    'auditLog',
+    'employees',
+    'ai',
+    'lastUpdatedAt',
+  ]);
+
+  for (const key of Object.keys(nextObj)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      return {
+        allowed: false,
+        code: 'PROTOTYPE_POLLUTION_ATTEMPT',
+        section: key,
+        reason: 'Запрещено использование прототипных ключей.',
+      };
+    }
+    if (!allowedRootKeys.has(key)) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: key,
+        reason: `Неизвестная или запрещенная секция "${key}" в рабочей области.`,
+      };
+    }
+  }
+
   const nextState = nextStateRaw as WorkspaceState;
 
   // Prevent tampering with authoritative approvals via generic PUT /api/workspace
@@ -250,6 +292,58 @@ function validateWorkspaceMutationPermissions(
       section: 'ai.approvals',
       reason: 'Очередь одобрений защищена серверной машиной состояний. Используйте /api/approvals и /api/approvals/:id/decide.',
     };
+  }
+
+  // Prevent unauthorized modification of server-owned AI state & logs
+  if (nextState.ai) {
+    if (
+      'conversations' in nextState.ai &&
+      canonicalHash(nextState.ai.conversations ?? []) !== canonicalHash(currentState.ai.conversations ?? []) &&
+      role !== 'owner' &&
+      role !== 'admin'
+    ) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'ai.conversations',
+        reason: 'Изменение клиентских диалогов AI через массовый PUT запрещено для вашей роли.',
+      };
+    }
+    if (
+      'chatHistory' in nextState.ai &&
+      canonicalHash(nextState.ai.chatHistory ?? []) !== canonicalHash(currentState.ai.chatHistory ?? []) &&
+      role !== 'owner' &&
+      role !== 'admin'
+    ) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'ai.chatHistory',
+        reason: 'Изменение истории чата AI через массовый PUT запрещено.',
+      };
+    }
+    if (
+      'events' in nextState.ai &&
+      canonicalHash(nextState.ai.events ?? []) !== canonicalHash(currentState.ai.events ?? [])
+    ) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'ai.events',
+        reason: 'Лента событий компании управляется сервером и EventWorker.',
+      };
+    }
+    if (
+      'agentAuditLog' in nextState.ai &&
+      canonicalHash(nextState.ai.agentAuditLog ?? []) !== canonicalHash(currentState.ai.agentAuditLog ?? [])
+    ) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_SECTION_MUTATION',
+        section: 'ai.agentAuditLog',
+        reason: 'Журнал аудита AI защищен сервером.',
+      };
+    }
   }
 
   // System config sections: company profile, modules map, edges, AI permission policy -> owner/admin only
@@ -329,7 +423,7 @@ function validateWorkspaceMutationPermissions(
       allowed: false,
       code: 'FORBIDDEN_SECTION_MUTATION',
       section: 'employees',
-      reason: 'Сотрудник не может изменять справочник сотрудников и оргструктуру.',
+      reason: 'Сотрудник не имеет прав на изменение справочника сотрудников.',
     };
   }
 
