@@ -142,4 +142,4 @@ jobs:
 
       # 13. Final explicit confirmation gate (runs only if every previous step succeeded)
       - name: 13. Confirm all CI security gates passed
-        run: echo "ALL_P12_4_CI_GATES_PASSED (Node $(node -v), PostgreSQL 15+ Fail-Closed RLS as bos_app_runtime)"
+        run: echo "ALL_P12_4_1_CI_GATES_PASSED (Node $(node -v), PostgreSQL 15+ Fail-Closed RLS as bos_app_runtime)"

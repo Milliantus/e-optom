@@ -26,6 +26,138 @@ function extractCreatedTables(schemaSql: string): string[] {
   return Array.from(new Set(matches.map((m) => m[1].toLowerCase()))).sort();
 }
 
+interface PgErrorLike extends Error {
+  code?: string;
+  severity?: string;
+  detail?: string;
+  hint?: string;
+  table?: string;
+  schema?: string;
+}
+
+/**
+ * Strict PostgreSQL negative security assertion helper.
+ * Refuses to pass on syntax errors (42601), missing tables (42P01), missing columns (42703),
+ * aborted transactions (25P02), connection errors (08xxx), or untyped generic errors.
+ */
+async function assertPgDenied(
+  fn: () => Promise<unknown>,
+  opts: {
+    label: string;
+    expectedCodes: readonly string[];
+    expectedMessage: RegExp;
+  },
+): Promise<PgErrorLike> {
+  let caught: unknown = null;
+  try {
+    await fn();
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, `[${opts.label}] Expected PostgreSQL denial, but operation succeeded!`);
+  assert.ok(
+    caught instanceof Error,
+    `[${opts.label}] Expected Error instance, got ${typeof caught}`,
+  );
+  const pgErr = caught as PgErrorLike;
+  assert.ok(
+    typeof pgErr.code === 'string' && opts.expectedCodes.includes(pgErr.code),
+    `[${opts.label}] Expected SQLSTATE ${opts.expectedCodes.join('|')}, got ${pgErr.code ?? 'NONE'} (${pgErr.message})`,
+  );
+  assert.match(
+    pgErr.message,
+    opts.expectedMessage,
+    `[${opts.label}] Unexpected PostgreSQL message for SQLSTATE ${pgErr.code}: ${pgErr.message}`,
+  );
+  return pgErr;
+}
+
+test('P12.4.1: assertPgDenied accepts real PG15 denials and strictly rejects false positives (syntax, missing table, 25P02, network)', async () => {
+  const mkPgErr = (message: string, code?: string): PgErrorLike => {
+    const e = new Error(message) as PgErrorLike;
+    if (code !== undefined) e.code = code;
+    return e;
+  };
+
+  // Real PG 15 ownership/permission denials MUST pass
+  await assertPgDenied(
+    async () => {
+      throw mkPgErr('must be owner of relation backups', '42501');
+    },
+    {
+      label: 'pg15-owner-relation',
+      expectedCodes: ['42501'],
+      expectedMessage: /must be owner of (?:table|relation)|permission denied/i,
+    },
+  );
+  await assertPgDenied(
+    async () => {
+      throw mkPgErr('must be owner of table backups', '42501');
+    },
+    {
+      label: 'pg15-owner-table',
+      expectedCodes: ['42501'],
+      expectedMessage: /must be owner of (?:table|relation)|permission denied/i,
+    },
+  );
+  await assertPgDenied(
+    async () => {
+      throw mkPgErr('new row violates row-level security policy for table "backups"', '42501');
+    },
+    {
+      label: 'pg15-rls-violation',
+      expectedCodes: ['42501'],
+      expectedMessage: /row-level security policy/i,
+    },
+  );
+  await assertPgDenied(
+    async () => {
+      throw mkPgErr('immutable_audit rows are append-only and cannot be modified or deleted', 'P0001');
+    },
+    {
+      label: 'pg15-immutable-trigger',
+      expectedCodes: ['42501', 'P0001'],
+      expectedMessage: /permission denied|append-only/i,
+    },
+  );
+
+  // False positives MUST fail loudly
+  for (const bad of [
+    { name: 'syntax-error', err: mkPgErr('syntax error at or near "FORM"', '42601') },
+    { name: 'missing-table', err: mkPgErr('relation "backups" does not exist', '42P01') },
+    { name: 'missing-column', err: mkPgErr('column "foo" does not exist', '42703') },
+    { name: 'aborted-tx', err: mkPgErr('current transaction is aborted, commands ignored until end of transaction block', '25P02') },
+    { name: 'connection-error', err: mkPgErr('connection terminated unexpectedly', '08006') },
+    { name: 'no-sqlstate', err: mkPgErr('permission denied for table backups') },
+  ]) {
+    await assert.rejects(
+      () =>
+        assertPgDenied(
+          async () => {
+            throw bad.err;
+          },
+          {
+            label: bad.name,
+            expectedCodes: ['42501'],
+            expectedMessage: /must be owner of (?:table|relation)|permission denied/i,
+          },
+        ),
+      `assertPgDenied MUST reject ${bad.name}`,
+    );
+  }
+
+  // Successful query MUST fail assertPgDenied
+  await assert.rejects(
+    () =>
+      assertPgDenied(async () => 'unexpected-success', {
+        label: 'unexpected-success',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied/i,
+      }),
+    /succeeded/i,
+  );
+});
+
 test('P12.3.1: Static SQL Audit — Complete 16-table parity, strict fail-closed RLS, password-free prod roles, guarded test bootstrap & pinned SECURITY DEFINER', () => {
   const schemaPath = path.resolve(process.cwd(), 'server', 'database', 'postgresSchema.sql');
   const prodRolesPath = path.resolve(process.cwd(), 'server', 'database', 'postgresRoles.sql');
@@ -305,30 +437,175 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
     assert.deepEqual(roleSec.unprotectedTables, [], 'ALL 16 tables must have ENABLE + FORCE RLS');
     assert.equal(roleSec.enforced, true, 'Full RLS enforcement check must pass');
 
-    // Runtime role cannot tamper with RLS, policies, schema, functions, or roles
-    await assert.rejects(
+    // Runtime role cannot tamper with RLS, FORCE RLS, policies, triggers, schema, functions, or roles
+    const ownerOrPermRe = /must be owner of (?:table|relation)|permission denied/i;
+    await assertPgDenied(
       () => livePool.query('ALTER TABLE backups DISABLE ROW LEVEL SECURITY'),
-      /must be owner of table|permission denied/i,
+      { label: 'disable-rls-backups', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
     );
-    await assert.rejects(
+    await assertPgDenied(
+      () => livePool.query('ALTER TABLE backups NO FORCE ROW LEVEL SECURITY'),
+      { label: 'no-force-rls-backups', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
+    );
+    await assertPgDenied(
       () => livePool.query('DROP POLICY p_backups_tenant_isolation ON backups'),
-      /must be owner of table|permission denied/i,
+      { label: 'drop-policy-backups', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
     );
-    await assert.rejects(
+    await assertPgDenied(
+      () => livePool.query('CREATE POLICY rogue_policy ON backups FOR ALL USING (true)'),
+      { label: 'create-policy-backups', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
+    );
+    await assertPgDenied(
+      () => livePool.query('ALTER POLICY p_backups_tenant_isolation ON backups USING (true)'),
+      { label: 'alter-policy-backups', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
+    );
+    await assertPgDenied(
+      () => livePool.query('TRUNCATE backups'),
+      { label: 'truncate-backups', expectedCodes: ['42501'], expectedMessage: /permission denied/i },
+    );
+    await assertPgDenied(
+      () => livePool.query('DROP TRIGGER trg_immutable_audit_no_truncate ON immutable_audit'),
+      { label: 'drop-audit-truncate-trigger', expectedCodes: ['42501'], expectedMessage: ownerOrPermRe },
+    );
+    await assertPgDenied(
       () => livePool.query('CREATE TABLE rogue_runtime_table (id TEXT)'),
-      /permission denied/i,
+      { label: 'create-table-public', expectedCodes: ['42501'], expectedMessage: /permission denied/i },
     );
-    await assert.rejects(
+    await assertPgDenied(
       () =>
         livePool.query(
           "CREATE FUNCTION rogue_definer() RETURNS INT LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
         ),
-      /permission denied/i,
+      { label: 'create-function-public', expectedCodes: ['42501'], expectedMessage: /permission denied/i },
     );
-    await assert.rejects(
+    await assertPgDenied(
+      () => livePool.query('ALTER SCHEMA public OWNER TO bos_app_runtime'),
+      {
+        label: 'alter-schema-owner',
+        expectedCodes: ['42501'],
+        expectedMessage: /must be owner of schema|permission denied/i,
+      },
+    );
+    await assertPgDenied(
       () => livePool.query('SET ROLE bos_migrator'),
-      /permission denied/i,
+      { label: 'set-role-migrator', expectedCodes: ['42501'], expectedMessage: /permission denied/i },
     );
+    await assertPgDenied(
+      () => livePool.query('ALTER ROLE bos_app_runtime BYPASSRLS'),
+      {
+        label: 'alter-role-bypassrls',
+        expectedCodes: ['42501'],
+        expectedMessage: /must be superuser|permission denied/i,
+      },
+    );
+
+    // Post-attempt state verification: ZERO tampering side effects on RLS, policies, schema, triggers, or role
+    const postTamperUser = await livePool.query<{ u: string }>('SELECT current_user AS u');
+    assert.equal(postTamperUser.rows[0].u, roleSec.roleName, 'current_user must remain unchanged after SET ROLE denial');
+
+    const schemaCreatePriv = await livePool.query<{ can_create: boolean }>(
+      "SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS can_create",
+    );
+    assert.equal(schemaCreatePriv.rows[0].can_create, false, 'Runtime role must NOT have CREATE on schema public');
+
+    const rogueTbl = await livePool.query<{ oid: string | null }>(
+      "SELECT to_regclass('public.rogue_runtime_table') AS oid",
+    );
+    assert.equal(rogueTbl.rows[0].oid, null, 'rogue_runtime_table must not exist');
+
+    const rogueFn = await livePool.query(
+      "SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname = 'rogue_definer'",
+    );
+    assert.equal(rogueFn.rows.length, 0, 'rogue_definer must not exist');
+
+    // Exact privilege matrix across ALL 16 protected tables
+    for (const tbl of ALL_PROTECTED_TABLES) {
+      const privRow = await livePool.query<{
+        tableowner: string;
+        can_truncate: boolean;
+        can_references: boolean;
+        can_trigger: boolean;
+        can_insert: boolean;
+        can_update: boolean;
+        can_delete: boolean;
+        rls_on: boolean;
+        rls_force: boolean;
+      }>(
+        `SELECT
+           t.tableowner,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'TRUNCATE') AS can_truncate,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'REFERENCES') AS can_references,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'TRIGGER') AS can_trigger,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'INSERT') AS can_insert,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'UPDATE') AS can_update,
+           has_table_privilege(current_user, format('public.%I', t.tablename), 'DELETE') AS can_delete,
+           c.relrowsecurity AS rls_on,
+           c.relforcerowsecurity AS rls_force
+         FROM pg_tables t
+         JOIN pg_namespace n ON n.nspname = t.schemaname
+         JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+         WHERE t.schemaname = 'public' AND t.tablename = $1`,
+        [tbl],
+      );
+      assert.equal(privRow.rows.length, 1, `Table ${tbl} must exist in public schema`);
+      const p = privRow.rows[0];
+      assert.notEqual(p.tableowner, roleSec.roleName, `[${tbl}] runtime role must not own table`);
+      assert.equal(p.rls_on, true, `[${tbl}] ENABLE ROW LEVEL SECURITY must stay ON`);
+      assert.equal(p.rls_force, true, `[${tbl}] FORCE ROW LEVEL SECURITY must stay ON`);
+      assert.equal(p.can_truncate, false, `[${tbl}] runtime role must NOT have TRUNCATE`);
+      assert.equal(p.can_references, false, `[${tbl}] runtime role must NOT have REFERENCES`);
+      assert.equal(p.can_trigger, false, `[${tbl}] runtime role must NOT have TRIGGER`);
+
+      if (tbl === 'immutable_audit' || tbl === 'webhook_quarantine' || tbl === 'schema_migrations') {
+        assert.equal(p.can_update, false, `[${tbl}] runtime role must NOT have UPDATE`);
+        assert.equal(p.can_delete, false, `[${tbl}] runtime role must NOT have DELETE`);
+      }
+      if (tbl === 'schema_migrations') {
+        assert.equal(p.can_insert, false, `[${tbl}] runtime role must NOT have INSERT`);
+      }
+    }
+
+    // Verify ALL 16 policies remain intact and no rogue_policy was created
+    const polRes = await livePool.query<{ tablename: string; policyname: string }>(
+      "SELECT tablename, policyname FROM pg_policies WHERE schemaname = 'public' ORDER BY tablename, policyname",
+    );
+    assert.equal(
+      polRes.rows.some((r) => r.policyname === 'rogue_policy'),
+      false,
+      'rogue_policy must not exist after denied CREATE POLICY',
+    );
+    for (const tbl of TENANT_PROTECTED_TABLES) {
+      assert.equal(
+        polRes.rows.some((r) => r.tablename === tbl && r.policyname === `p_${tbl}_tenant_isolation`),
+        true,
+        `Policy p_${tbl}_tenant_isolation must remain intact`,
+      );
+    }
+    for (const tbl of SYSTEM_PROTECTED_TABLES) {
+      assert.equal(
+        polRes.rows.some((r) => r.tablename === tbl && r.policyname === `p_${tbl}_system_scope`),
+        true,
+        `Policy p_${tbl}_system_scope must remain intact`,
+      );
+    }
+
+    // Verify immutable_audit triggers remain enabled
+    const trigRes = await livePool.query<{ tgname: string; tgenabled: string }>(
+      `SELECT tg.tgname, tg.tgenabled::text AS tgenabled
+       FROM pg_trigger tg
+       JOIN pg_class c ON c.oid = tg.tgrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public' AND c.relname = 'immutable_audit' AND NOT tg.tgisinternal`,
+    );
+    for (const expectedTrig of [
+      'trg_immutable_audit_no_update',
+      'trg_immutable_audit_no_delete',
+      'trg_immutable_audit_no_truncate',
+    ]) {
+      const hit = trigRes.rows.find((r) => r.tgname === expectedTrig);
+      assert.ok(hit, `Trigger ${expectedTrig} must exist on immutable_audit`);
+      assert.equal(hit.tgenabled, 'O', `Trigger ${expectedTrig} must stay enabled`);
+    }
 
     // =========================================================================
     // 2. SEED REAL ROWS FOR TENANT A AND TENANT B IN ALL 14 TENANT TABLES
@@ -580,17 +857,27 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
           );
         }
 
-        // Unscoped direct INSERT into tenant table must fail with RLS error
-        await assert.rejects(
+        // Unscoped direct INSERT into tenant table must fail with SQLSTATE 42501 RLS violation
+        const unscopedBkpId = `bkp-fail-${mode}-${runTag}`;
+        await assertPgDenied(
           () =>
             client.query(
               `INSERT INTO backups (id, workspace_id, version, reason, state_json) VALUES ($1, $2, 1, 'unscoped', '{}'::jsonb)`,
-              [`bkp-fail-${mode}-${runTag}`, wsA],
+              [unscopedBkpId, wsA],
             ),
-          /row-level security policy/i,
+          {
+            label: `unscoped-insert-backups-${mode}`,
+            expectedCodes: ['42501'],
+            expectedMessage: /row-level security policy/i,
+          },
         );
 
         await client.query('ROLLBACK');
+        // Side-effect check: unscoped row must NOT exist in Tenant A
+        await storage.withTenantTx(wsA, async (chk) => {
+          const r = await chk.query('SELECT id FROM backups WHERE id = $1', [unscopedBkpId]);
+          assert.equal(r.rows.length, 0, `Unscoped INSERT (${mode}) must leave zero side effects`);
+        });
       } finally {
         client.release();
       }
@@ -852,22 +1139,28 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
         assert.equal(resA.rows.length, 1, `[${spec.table}] Tenant A SELECT must see its own row`);
       });
 
-      // Cross-tenant INSERT fails with RLS violation
+      // Cross-tenant INSERT fails with SQLSTATE 42501 RLS violation
       await storage.withTenantTx(wsA, async (c) => {
-        await assert.rejects(
+        await assertPgDenied(
           () => c.query(spec.crossInsertSql, spec.crossInsertParams),
-          /row-level security policy/i,
-          `[${spec.table}] Cross-tenant INSERT must be blocked by RLS`,
+          {
+            label: `${spec.table}-cross-insert`,
+            expectedCodes: ['42501'],
+            expectedMessage: /row-level security policy/i,
+          },
         );
       });
 
-      // Cross-tenant UPDATE affects 0 rows (or rejected on append-only audit)
+      // Cross-tenant UPDATE affects 0 rows (or rejected with 42501/P0001 on append-only audit)
       await storage.withTenantTx(wsA, async (c) => {
         if (spec.appendOnly) {
-          await assert.rejects(
+          await assertPgDenied(
             () => c.query(spec.crossUpdateBSql, spec.crossUpdateBParams),
-            /permission denied|append-only/i,
-            `[${spec.table}] UPDATE must be blocked`,
+            {
+              label: `${spec.table}-append-only-update`,
+              expectedCodes: ['42501', 'P0001'],
+              expectedMessage: /permission denied|append-only/i,
+            },
           );
         } else {
           const upd = await c.query(spec.crossUpdateBSql, spec.crossUpdateBParams);
@@ -875,24 +1168,30 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
         }
       });
 
-      // Moving own row from Tenant A into Tenant B fails with RLS WITH CHECK violation
+      // Moving own row from Tenant A into Tenant B fails with SQLSTATE 42501 RLS WITH CHECK violation
       if (spec.crossMoveAToBSql && spec.crossMoveAToBParams) {
         await storage.withTenantTx(wsA, async (c) => {
-          await assert.rejects(
+          await assertPgDenied(
             () => c.query(spec.crossMoveAToBSql!, spec.crossMoveAToBParams!),
-            /row-level security policy/i,
-            `[${spec.table}] Reassigning row from Tenant A to Tenant B must be blocked by WITH CHECK`,
+            {
+              label: `${spec.table}-cross-move-a-to-b`,
+              expectedCodes: ['42501'],
+              expectedMessage: /row-level security policy/i,
+            },
           );
         });
       }
 
-      // Cross-tenant DELETE affects 0 rows (or rejected on append-only audit)
+      // Cross-tenant DELETE affects 0 rows (or rejected with 42501/P0001 on append-only audit)
       await storage.withTenantTx(wsA, async (c) => {
         if (spec.appendOnly) {
-          await assert.rejects(
+          await assertPgDenied(
             () => c.query(spec.crossDeleteBSql, spec.crossDeleteBParams),
-            /permission denied|append-only/i,
-            `[${spec.table}] DELETE must be blocked`,
+            {
+              label: `${spec.table}-append-only-delete`,
+              expectedCodes: ['42501', 'P0001'],
+              expectedMessage: /permission denied|append-only/i,
+            },
           );
         } else {
           const del = await c.query(spec.crossDeleteBSql, spec.crossDeleteBParams);
@@ -900,10 +1199,21 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
         }
       });
 
-      // Verify Tenant B row still intact after all attacks
+      // Side-effect verification: Tenant A row still intact & Tenant B row still intact
+      await storage.withTenantTx(wsA, async (c) => {
+        const resA = await c.query(spec.crossSelectSql, [spec.idA]);
+        assert.equal(resA.rows.length, 1, `[${spec.table}] Tenant A row must remain intact after denied move`);
+      });
       await storage.withTenantTx(wsB, async (c) => {
         const resB = await c.query(spec.crossSelectSql, [spec.idB]);
-        assert.equal(resB.rows.length, 1, `[${spec.table}] Tenant B row must remain intact`);
+        assert.equal(resB.rows.length, 1, `[${spec.table}] Tenant B row must remain intact after all attacks`);
+        const forgedProbeId = spec.table === 'provider_webhooks'
+          ? String(spec.crossInsertParams[1])
+          : spec.table === 'channel_bindings'
+            ? String(spec.crossInsertParams[2])
+            : String(spec.crossInsertParams[0]);
+        const forgedCheck = await c.query(spec.crossSelectSql, [forgedProbeId]);
+        assert.equal(forgedCheck.rows.length, 0, `[${spec.table}] Rejected cross-tenant INSERT must not persist in Tenant B`);
       });
     }
 
@@ -928,28 +1238,87 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
       assert.equal((await c.query('SELECT * FROM schema_migrations')).rows.length, 0);
     });
 
-    // Wrong system scope -> 0 rows
+    // Wrong system scope -> 0 rows on ALL 14 tenant tables and other system table
     await storage.withSystemTx('webhook_quarantine', async (c) => {
-      assert.ok((await c.query('SELECT * FROM webhook_quarantine')).rows.length >= 1);
+      assert.ok((await c.query('SELECT * FROM webhook_quarantine WHERE external_message_id = $1', [`q-${runTag}`])).rows.length === 1);
       assert.equal((await c.query('SELECT * FROM schema_migrations')).rows.length, 0);
-      assert.equal((await c.query('SELECT * FROM backups')).rows.length, 0);
-      await assert.rejects(() => c.query('DELETE FROM webhook_quarantine'), /permission denied|row-level security/i);
+      for (const tbl of TENANT_PROTECTED_TABLES) {
+        assert.equal(
+          (await c.query(`SELECT * FROM ${tbl}`)).rows.length,
+          0,
+          `System scope webhook_quarantine MUST NOT read tenant table ${tbl}`,
+        );
+      }
+    });
+    // Separate transactions per negative DML so a 42501 never triggers 25P02 aborted-tx masking
+    await storage.withSystemTx('webhook_quarantine', async (c) => {
+      await assertPgDenied(() => c.query('DELETE FROM webhook_quarantine'), {
+        label: 'delete-webhook-quarantine',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied|row-level security/i,
+      });
+    });
+    await storage.withSystemTx('webhook_quarantine', async (c) => {
+      await assertPgDenied(() => c.query("UPDATE webhook_quarantine SET reason = 'hack'"), {
+        label: 'update-webhook-quarantine',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied|row-level security/i,
+      });
+    });
+    await storage.withSystemTx('webhook_quarantine', async (c) => {
+      await assertPgDenied(() => c.query('TRUNCATE webhook_quarantine'), {
+        label: 'truncate-webhook-quarantine',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied/i,
+      });
+    });
+    // Side-effect check: quarantine row remains intact
+    await storage.withSystemTx('webhook_quarantine', async (c) => {
+      const qAfter = await c.query('SELECT id FROM webhook_quarantine WHERE external_message_id = $1', [`q-${runTag}`]);
+      assert.equal(qAfter.rows.length, 1, 'webhook_quarantine row must remain intact after denied DML');
     });
 
     await storage.withSystemTx('schema_migrations', async (c) => {
       const migs = await c.query<{ version: number }>('SELECT version FROM schema_migrations');
-      assert.ok(migs.rows.length >= 4);
+      assert.ok(migs.rows.length >= 6);
       assert.equal((await c.query('SELECT * FROM webhook_quarantine')).rows.length, 0);
-      assert.equal((await c.query('SELECT * FROM workspaces')).rows.length, 0);
-      await assert.rejects(
+      for (const tbl of TENANT_PROTECTED_TABLES) {
+        assert.equal(
+          (await c.query(`SELECT * FROM ${tbl}`)).rows.length,
+          0,
+          `System scope schema_migrations MUST NOT read tenant table ${tbl}`,
+        );
+      }
+    });
+    await storage.withSystemTx('schema_migrations', async (c) => {
+      await assertPgDenied(
         () => c.query("INSERT INTO schema_migrations (version, name) VALUES (999, 'hack')"),
-        /permission denied|row-level security/i,
+        {
+          label: 'insert-schema-migrations',
+          expectedCodes: ['42501'],
+          expectedMessage: /permission denied|row-level security/i,
+        },
       );
-      await assert.rejects(() => c.query('DELETE FROM schema_migrations'), /permission denied|row-level security/i);
+    });
+    await storage.withSystemTx('schema_migrations', async (c) => {
+      await assertPgDenied(() => c.query('DELETE FROM schema_migrations'), {
+        label: 'delete-schema-migrations',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied|row-level security/i,
+      });
+    });
+    await storage.withSystemTx('schema_migrations', async (c) => {
+      await assertPgDenied(() => c.query('TRUNCATE schema_migrations'), {
+        label: 'truncate-schema-migrations',
+        expectedCodes: ['42501'],
+        expectedMessage: /permission denied/i,
+      });
     });
 
     const migrations = await storage.listSchemaMigrations();
     assert.ok(migrations.some((m) => m.version === 6), 'Migration v6 must be applied');
+    assert.ok(migrations.some((m) => m.version === 7), 'Migration v7 (immutable_audit truncate guard) must be applied');
+    assert.equal(migrations.some((m) => m.version === 999), false, 'Denied migration v999 must not exist');
 
     // =========================================================================
     // 6. CONNECTION POOL REUSE & ROLLBACK SAFETY (max: 1)
@@ -1015,8 +1384,43 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
       assert.equal(meta.rt_exec, true, `${fnName} must grant EXECUTE to bos_app_runtime`);
     }
 
-    // Negative inputs (NULL / empty / whitespace / unknown) must return false / null / 0 rows
-    for (const bad of [null, '', '   ', `unknown-${runTag}`]) {
+    // Ensure NO unexpected extra SECURITY DEFINER function exists in public schema
+    const allDefinerRes = await livePool.query<{ proname: string }>(
+      `SELECT p.proname
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.prosecdef = TRUE
+       ORDER BY p.proname ASC`,
+    );
+    assert.deepEqual(
+      allDefinerRes.rows.map((r) => r.proname),
+      [...SECURITY_DEFINER_SYSTEM_FUNCTIONS].sort(),
+      'Exact set of SECURITY DEFINER functions in public schema must match SECURITY_DEFINER_SYSTEM_FUNCTIONS',
+    );
+
+    // Ensure trigger function is NOT SECURITY DEFINER, pins search_path, and revokes PUBLIC
+    const trigFnMeta = await livePool.query<{
+      prosecdef: boolean;
+      proconfig: string[] | null;
+      pub_exec: boolean;
+    }>(
+      `SELECT
+         p.prosecdef,
+         p.proconfig,
+         has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'prevent_immutable_audit_mutation'`,
+    );
+    assert.equal(trigFnMeta.rows.length, 1);
+    assert.equal(trigFnMeta.rows[0].prosecdef, false);
+    assert.ok(
+      (trigFnMeta.rows[0].proconfig ?? []).some((cfg) => cfg.replace(/\s+/g, '') === 'search_path=public,pg_temp'),
+    );
+    assert.equal(trigFnMeta.rows[0].pub_exec, false);
+
+    // Negative & SQL-injection-style inputs must return false / null / 0 rows
+    for (const bad of [null, '', '   ', `unknown-${runTag}`, "' OR '1'='1", "'; DROP TABLE backups; --"]) {
       assert.equal((await livePool.query('SELECT sys_workspace_exists($1) AS v', [bad])).rows[0].v, false);
       assert.equal((await livePool.query('SELECT * FROM sys_authenticate_user_lookup($1)', [bad])).rows.length, 0);
       assert.equal((await livePool.query('SELECT * FROM sys_validate_session_lookup($1)', [bad])).rows.length, 0);
@@ -1031,6 +1435,24 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
       (await livePool.query('SELECT sys_peek_next_due_event_workspace(NULL) AS v')).rows[0].v,
       null,
     );
+
+    // Verify minimal exposed columns for auth/session lookup functions
+    const wsIdsRes = await livePool.query<{ id: string }>('SELECT * FROM sys_list_workspace_ids()');
+    assert.deepEqual(Object.keys(wsIdsRes.rows[0] ?? {}), ['id']);
+    assert.ok(wsIdsRes.rows.some((r) => r.id === wsA) && wsIdsRes.rows.some((r) => r.id === wsB));
+    assert.ok(Number((await livePool.query('SELECT sys_count_users() AS c')).rows[0].c) >= 2);
+    const authLookupCols = await livePool.query(
+      'SELECT * FROM sys_authenticate_user_lookup($1)',
+      [userA.email],
+    );
+    assert.equal(authLookupCols.rows.length, 1);
+    assert.equal('token_hash' in authLookupCols.rows[0], false);
+    const sessLookupCols = await livePool.query(
+      'SELECT * FROM sys_validate_session_lookup($1)',
+      [sessHashA],
+    );
+    assert.equal(sessLookupCols.rows.length, 1);
+    assert.equal('password_hash' in sessLookupCols.rows[0], false);
 
     // Valid session lookup must resolve ONLY owning tenant
     const sessUserA = await storage.getUserBySessionToken(sessTokenA);
@@ -1051,12 +1473,23 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
     const doneEvt = await storage.getEventById(claimed.id, claimed.workspaceId);
     assert.equal(doneEvt?.status, 'completed');
 
-    // P12.4: immutable_audit must reject TRUNCATE as well as UPDATE/DELETE
-    await assert.rejects(
+    // P12.4.1: immutable_audit must reject TRUNCATE with SQLSTATE 42501/P0001 and preserve all rows
+    await assertPgDenied(
       () => storage.withTenantTx(wsA, async (c) => c.query('TRUNCATE immutable_audit')),
-      /permission denied|immutable|cannot/i,
-      'TRUNCATE immutable_audit MUST be blocked for runtime role and by trigger',
+      {
+        label: 'truncate-immutable-audit',
+        expectedCodes: ['42501', 'P0001'],
+        expectedMessage: /permission denied|append-only|immutable/i,
+      },
     );
+    await storage.withTenantTx(wsA, async (c) => {
+      const audAfter = await c.query('SELECT id FROM immutable_audit WHERE id = $1', [audA.id]);
+      assert.equal(audAfter.rows.length, 1, 'Tenant A immutable_audit row must remain intact after denied TRUNCATE');
+    });
+    await storage.withTenantTx(wsB, async (c) => {
+      const audAfter = await c.query('SELECT id FROM immutable_audit WHERE id = $1', [audB.id]);
+      assert.equal(audAfter.rows.length, 1, 'Tenant B immutable_audit row must remain intact after denied TRUNCATE');
+    });
 
     const health = await storage.checkHealth();
     assert.equal(health.ok, true);
