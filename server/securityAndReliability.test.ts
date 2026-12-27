@@ -1056,3 +1056,139 @@ test('Scenario K (P2.1): crash-mid-execution approval recovery moves executing t
   }
 });
 
+test('Scenario L (P1.6): PUT /api/workspace strictly blocks client tampering with auditLog, approvals, events, and prototype pollution', async () => {
+  const dbFile = tmpDbPath('p16-put-audit');
+  const srv = await startTestServer(dbFile);
+  try {
+    const setupRes = await fetch(`${srv.baseUrl}/api/auth/setup-owner`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@putaudit.ru', name: 'Owner', password: 'StrongPassword1!' }),
+    });
+    assert.equal(setupRes.status, 201);
+    const ownerToken = ((await setupRes.json()) as { token: string }).token;
+
+    // Create an employee
+    const invite = srv.db.createInvitation({
+      workspaceId: DEFAULT_WORKSPACE_ID,
+      email: 'emp@putaudit.ru',
+      role: 'employee',
+      createdBy: 'owner@putaudit.ru',
+    });
+    const acceptRes = await fetch(`${srv.baseUrl}/api/auth/accept-invite`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        inviteToken: invite.inviteToken,
+        name: 'Employee',
+        password: 'StrongPassword1!',
+      }),
+    });
+    assert.equal(acceptRes.status, 201);
+    const empToken = ((await acceptRes.json()) as { token: string }).token;
+
+    const currentWs = srv.db.getWorkspace(DEFAULT_WORKSPACE_ID);
+
+    // 1. Employee attempting to tamper with auditLog
+    const tamperedAuditState = {
+      ...currentWs.state,
+      auditLog: [
+        {
+          id: 'fake-audit',
+          timestamp: new Date().toISOString(),
+          moduleId: 'tasks',
+          entityId: 't1',
+          entityTitle: 'Forged',
+          action: 'delete',
+          summary: 'Hacker deleted record',
+        },
+      ],
+    };
+    const auditRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: tamperedAuditState, expectedVersion: currentWs.version }),
+    });
+    assert.equal(auditRes.status, 403);
+    const auditJson = (await auditRes.json()) as { code: string; section: string };
+    assert.equal(auditJson.code, 'FORBIDDEN_SECTION_MUTATION');
+    assert.equal(auditJson.section, 'auditLog');
+
+    // 2. Tampering with approvals
+    const tamperedAprState = {
+      ...currentWs.state,
+      ai: {
+        ...currentWs.state.ai,
+        approvals: [
+          {
+            id: 'forged-apr',
+            actionType: 'create_task',
+            permissionLevel: 'write',
+            title: 'Forged Approval',
+            description: 'Bypassing approvals',
+            reasoning: 'exploit',
+            moduleId: 'tasks',
+            payload: {},
+            status: 'completed',
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    };
+    const aprRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: tamperedAprState, expectedVersion: currentWs.version }),
+    });
+    assert.equal(aprRes.status, 403);
+    const aprJson = (await aprRes.json()) as { code: string; section: string };
+    assert.equal(aprJson.code, 'APPROVAL_MUTATION_FORBIDDEN');
+    assert.equal(aprJson.section, 'ai.approvals');
+
+    // 3. Tampering with ai.events
+    const tamperedEventsState = {
+      ...currentWs.state,
+      ai: {
+        ...currentWs.state.ai,
+        events: [
+          {
+            id: 'forged-evt',
+            type: 'deal_won',
+            severity: 'critical',
+            title: 'Fake Event',
+            description: 'Injected',
+            timestamp: new Date().toISOString(),
+            status: 'completed',
+          },
+        ],
+      },
+    };
+    const evtRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: tamperedEventsState, expectedVersion: currentWs.version }),
+    });
+    assert.equal(evtRes.status, 403);
+    const evtJson = (await evtRes.json()) as { code: string; section: string };
+    assert.equal(evtJson.code, 'FORBIDDEN_SECTION_MUTATION');
+    assert.equal(evtJson.section, 'ai.events');
+
+    // 4. Prototype pollution attempt (raw JSON key)
+    const rawProtoBody = JSON.stringify({
+      state: currentWs.state,
+      expectedVersion: currentWs.version,
+    }).replace('{"state":{', '{"state":{"__proto__":{"isAdmin":true},');
+
+    const protoRes = await fetch(`${srv.baseUrl}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${empToken}`, 'Content-Type': 'application/json' },
+      body: rawProtoBody,
+    });
+    assert.equal(protoRes.status, 403);
+    const protoJson = (await protoRes.json()) as { code: string };
+    assert.equal(protoJson.code, 'PROTOTYPE_POLLUTION_ATTEMPT');
+  } finally {
+    await srv.close();
+  }
+});
+

@@ -231,5 +231,221 @@ CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
 INSERT INTO schema_migrations (version, name)
 VALUES (2, 'production_postgres_multitenant_v2'),
-       (3, 'p11_tenant_webhooks_quarantine_single_owner_v3')
+       (3, 'p11_tenant_webhooks_quarantine_single_owner_v3'),
+       (4, 'p12_postgres_row_level_security_rls_v4')
 ON CONFLICT (version) DO NOTHING;
+
+-- ============================================================================
+-- P0.2 PostgreSQL Row Level Security (RLS) & Multi-Tenant Isolation Policies
+-- Enforces tenant boundary at the database engine level via app.current_workspace_id
+-- ============================================================================
+
+-- 1. Workspaces
+ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workspaces FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_workspaces_tenant_isolation ON workspaces;
+CREATE POLICY p_workspaces_tenant_isolation ON workspaces
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 2. Backups
+ALTER TABLE backups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE backups FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_backups_tenant_isolation ON backups;
+CREATE POLICY p_backups_tenant_isolation ON backups
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 3. Company memory
+ALTER TABLE company_memory ENABLE ROW LEVEL SECURITY;
+ALTER TABLE company_memory FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_company_memory_tenant_isolation ON company_memory;
+CREATE POLICY p_company_memory_tenant_isolation ON company_memory
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 4. Events
+ALTER TABLE events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_events_tenant_isolation ON events;
+CREATE POLICY p_events_tenant_isolation ON events
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 5. Workflow runs
+ALTER TABLE workflow_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE workflow_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_workflow_runs_tenant_isolation ON workflow_runs;
+CREATE POLICY p_workflow_runs_tenant_isolation ON workflow_runs
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 6. Approvals
+ALTER TABLE approvals ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approvals FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_approvals_tenant_isolation ON approvals;
+CREATE POLICY p_approvals_tenant_isolation ON approvals
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 7. Immutable audit
+ALTER TABLE immutable_audit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE immutable_audit FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_immutable_audit_tenant_isolation ON immutable_audit;
+CREATE POLICY p_immutable_audit_tenant_isolation ON immutable_audit
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 8. Idempotency keys
+ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_idempotency_keys_tenant_isolation ON idempotency_keys;
+CREATE POLICY p_idempotency_keys_tenant_isolation ON idempotency_keys
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 9. Provider webhooks
+ALTER TABLE provider_webhooks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE provider_webhooks FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_provider_webhooks_tenant_isolation ON provider_webhooks;
+CREATE POLICY p_provider_webhooks_tenant_isolation ON provider_webhooks
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 10. Channel bindings
+ALTER TABLE channel_bindings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE channel_bindings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_channel_bindings_tenant_isolation ON channel_bindings;
+CREATE POLICY p_channel_bindings_tenant_isolation ON channel_bindings
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 11. Message deliveries
+ALTER TABLE message_deliveries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE message_deliveries FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_message_deliveries_tenant_isolation ON message_deliveries;
+CREATE POLICY p_message_deliveries_tenant_isolation ON message_deliveries
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 12. Users
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_users_tenant_isolation ON users;
+CREATE POLICY p_users_tenant_isolation ON users
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 13. Invitations
+ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invitations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_invitations_tenant_isolation ON invitations;
+CREATE POLICY p_invitations_tenant_isolation ON invitations
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR workspace_id = current_setting('app.current_workspace_id', true)
+  );
+
+-- 14. Sessions
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_sessions_tenant_isolation ON sessions;
+CREATE POLICY p_sessions_tenant_isolation ON sessions
+  FOR ALL
+  USING (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR user_id IN (SELECT id FROM users WHERE workspace_id = current_setting('app.current_workspace_id', true))
+  )
+  WITH CHECK (
+    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
+    OR user_id IN (SELECT id FROM users WHERE workspace_id = current_setting('app.current_workspace_id', true))
+  );

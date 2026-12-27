@@ -23,6 +23,7 @@ import {
 import {
   TABLES_IN_ORDER,
   migrateSqliteToPostgres,
+  verifyMigrationIntegrity,
 } from './database/migrateSqliteToPostgres.ts';
 import {
   EventWorker,
@@ -753,6 +754,91 @@ test('P1.3: migrateSqliteToPostgres migrates all 15 tables preserving names/tena
   );
   assert.equal(failingPool.tables.get('workspaces')!.length, 0);
   assert.equal(failingPool.tables.get('users')!.length, 0);
+});
+
+test('P0.1: verifyMigrationIntegrity detects SHA-256 content mismatch, null vs empty string, and tenant mismatch when row counts are identical', async () => {
+  const sqliteFile = tmpDbPath('verify-integrity');
+  const sqliteDb = new CompanyDatabase(sqliteFile);
+  sqliteDb.ensureWorkspace('ws-integrity', 'Alpha Corp', true);
+  const now = new Date().toISOString();
+  const wsBefore = sqliteDb.getWorkspace('ws-integrity');
+
+  // Setup Postgres mock with SAME row count (1 workspace), but DIFFERENT state content
+  const pgPool = new RelationalMockPostgresPool();
+  pgPool.tables.get('workspaces')!.push({
+    id: 'ws-integrity',
+    name: 'Alpha Corp',
+    version: 1,
+    state_json: { ...wsBefore.state, company: { ...wsBefore.state.company, name: 'Alpha Corp MODIFIED' } },
+    updated_at: now,
+  });
+
+  // Verify should fail despite identical workspace row counts (1 == 1)
+  const result = await verifyMigrationIntegrity(sqliteFile, pgPool);
+  assert.equal(result.ok, false);
+  const wsMismatch = result.mismatches.find((m) => m.pk === 'ws-integrity');
+  assert.ok(wsMismatch, 'Expected workspace DATA_MISMATCH for ws-integrity');
+  assert.equal(wsMismatch.type, 'DATA_MISMATCH');
+  assert.equal(wsMismatch.pk, 'ws-integrity');
+  assert.ok(wsMismatch.diff?.state_json);
+
+  // Now perform actual migration into a fresh pgPool to achieve perfect match across all tables
+  const matchingPgPool = new RelationalMockPostgresPool();
+  const applied = await migrateSqliteToPostgres({ sqlitePath: sqliteFile, dryRun: false, pool: matchingPgPool });
+  assert.equal(applied.integrityOk, true);
+  assert.equal(applied.integrityMismatches.length, 0);
+
+  const matchingResult = await verifyMigrationIntegrity(sqliteFile, matchingPgPool);
+  assert.equal(matchingResult.ok, true);
+  assert.equal(matchingResult.mismatches.length, 0);
+  assert.equal(matchingResult.tables.workspaces.status, 'PASSED');
+
+  // Null vs Empty String detection test
+  const memRecord = sqliteDb.createMemory({
+    workspaceId: 'ws-integrity',
+    kind: 'knowledge',
+    category: 'cat',
+    title: 'title',
+    content: 'content',
+    verification: 'confirmed',
+    source: 'src',
+    moduleId: null,
+    entityId: null,
+  });
+
+  // In Postgres, insert with empty string "" instead of null for module_id
+  matchingPgPool.tables.get('company_memory')!.push({
+    id: memRecord.id,
+    workspace_id: memRecord.workspaceId,
+    kind: memRecord.kind,
+    category: memRecord.category,
+    title: memRecord.title,
+    content: memRecord.content,
+    verification: memRecord.verification,
+    source: memRecord.source,
+    module_id: '', // empty string instead of null!
+    entity_id: null,
+    created_at: memRecord.createdAt,
+    updated_at: memRecord.updatedAt,
+  });
+
+  const nullVsEmptyResult = await verifyMigrationIntegrity(sqliteFile, matchingPgPool);
+  assert.equal(nullVsEmptyResult.ok, false);
+  const memMismatch = nullVsEmptyResult.mismatches.find((m) => m.pk === memRecord.id);
+  assert.ok(memMismatch, 'Should detect null vs empty string mismatch in company_memory');
+  assert.equal(memMismatch?.type, 'DATA_MISMATCH');
+
+  // Tenant mismatch test
+  matchingPgPool.tables.get('company_memory')!.find((m) => m.id === memRecord.id)!.module_id = null; // fix null
+  matchingPgPool.tables.get('company_memory')!.find((m) => m.id === memRecord.id)!.workspace_id = 'ws-OTHER'; // alter tenant
+
+  const tenantMismatchResult = await verifyMigrationIntegrity(sqliteFile, matchingPgPool);
+  assert.equal(tenantMismatchResult.ok, false);
+  const tMismatch = tenantMismatchResult.mismatches.find((m) => m.pk === memRecord.id);
+  assert.ok(tMismatch, 'Should detect tenant mismatch in company_memory');
+  assert.equal(tMismatch?.type, 'TENANT_MISMATCH');
+
+  sqliteDb.close();
 });
 
 test('P1.4: ExecutionQueue adapters verify real API reachability honestly and /api/worker/push enforces HMAC signature', async () => {

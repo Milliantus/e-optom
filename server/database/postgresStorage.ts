@@ -144,6 +144,32 @@ export class PostgresCompanyStorage implements CompanyStorage {
     }
   }
 
+  /**
+   * Executes a database transaction with PostgreSQL Row Level Security (RLS) tenant context.
+   * Runs: SELECT set_config('app.current_workspace_id', $1, true);
+   * The parameter is_local = true ensures the setting automatically reverts on COMMIT or ROLLBACK,
+   * completely preventing connection pooling crosstalk or residual workspace context leaks.
+   */
+  async withTenantTx<T>(workspaceId: string, fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.current_workspace_id', $1, true)", [workspaceId]);
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Ignore secondary rollback error
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async checkHealth(): Promise<StorageHealthReport> {
     try {
       await this.pool.query('SELECT 1 AS ok');

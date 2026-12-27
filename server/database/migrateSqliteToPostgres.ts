@@ -4,13 +4,14 @@
  * events, workflow runs, approvals, immutable audit log, channel bindings, users, invitations, sessions, and quarantine.
  * Uses ON CONFLICT DO NOTHING so repeated runs are idempotent and never overwrite existing production records.
  *
- * Prerequisites:
- *   1. Provision Cloud SQL PostgreSQL (`pg` is already installed).
- *   2. Set SQL_HOST/SQL_USER/SQL_PASSWORD/SQL_DB_NAME (or DATABASE_URL / PG*).
- *   3. Run: npx tsx server/database/migrateSqliteToPostgres.ts --dry-run
- *   4. Run: npx tsx server/database/migrateSqliteToPostgres.ts --apply
+ * P0.1 Content-level SHA-256 Migration Integrity:
+ * - Canonical record SHA-256 hashing across all 15 tables
+ * - Detects matching records, missing records, extra records, content mismatches, tenant mismatches, and JSON differences
+ * - Strictly distinguishes NULL vs empty string
+ * - CLI commands: --inspect, --migrate, --apply, --verify, --resume, --report
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -36,12 +37,223 @@ export const TABLES_IN_ORDER = [
   'sessions',
 ] as const;
 
+export type TableName = (typeof TABLES_IN_ORDER)[number];
+
+export interface RecordMismatchDetail {
+  table: string;
+  pk?: string;
+  type: 'ROW_COUNT_MISMATCH' | 'MISSING_IN_POSTGRES' | 'EXTRA_IN_POSTGRES' | 'DATA_MISMATCH' | 'TENANT_MISMATCH';
+  message: string;
+  sqliteCount?: number;
+  postgresCount?: number;
+  sqliteHash?: string;
+  postgresHash?: string;
+  sqliteRow?: Record<string, unknown>;
+  postgresRow?: Record<string, unknown>;
+  diff?: Record<string, { sqlite: unknown; postgres: unknown }>;
+}
+
+export interface TableIntegrityReport {
+  table: string;
+  sqliteCount: number;
+  postgresCount: number;
+  matchedCount: number;
+  missingCount: number;
+  extraCount: number;
+  mismatchCount: number;
+  status: 'PASSED' | 'FAILED';
+}
+
+export interface IntegrityVerificationResult {
+  ok: boolean;
+  tables: Record<string, TableIntegrityReport>;
+  mismatches: RecordMismatchDetail[];
+  totalSqliteRecords: number;
+  totalPostgresRecords: number;
+  totalMatchedRecords: number;
+}
+
 export interface MigrationSummary {
   dryRun: boolean;
   tables: Record<string, number>;
   inserted: Record<string, number>;
   integrityOk: boolean;
-  integrityMismatches: Array<{ table: string; sqliteCount: number; postgresCount: number }>;
+  integrityMismatches: RecordMismatchDetail[];
+  integrityReport?: Record<string, TableIntegrityReport>;
+}
+
+const DATE_COLUMNS = new Set([
+  'created_at',
+  'updated_at',
+  'expires_at',
+  'used_at',
+  'revoked_at',
+  'next_run_at',
+  'lease_expires_at',
+  'processed_at',
+  'started_at',
+  'completed_at',
+  'timestamp',
+  'received_at',
+  'applied_at',
+]);
+
+const JSON_COLUMNS = new Set([
+  'state_json',
+  'payload_json',
+  'steps_json',
+  'result_json',
+]);
+
+export function getRecordPrimaryKey(tableName: string, row: Record<string, unknown>): string {
+  if (tableName === 'idempotency_keys') {
+    return String(row.key ?? '');
+  }
+  if (tableName === 'invitations' || tableName === 'sessions') {
+    return String(row.token_hash ?? '');
+  }
+  if (tableName === 'provider_webhooks') {
+    return `${row.workspace_id ?? ''}:${row.channel ?? ''}:${row.external_message_id ?? ''}`;
+  }
+  return String(row.id ?? '');
+}
+
+export function canonicalizeJson(val: unknown): unknown {
+  if (val === null) return { __type: 'null' };
+  if (val === undefined) return { __type: 'undefined' };
+  if (typeof val !== 'object') return val;
+  if (Array.isArray(val)) {
+    return val.map(canonicalizeJson);
+  }
+  const obj = val as Record<string, unknown>;
+  const sortedKeys = Object.keys(obj).sort();
+  const sortedObj: Record<string, unknown> = {};
+  for (const k of sortedKeys) {
+    sortedObj[k] = canonicalizeJson(obj[k]);
+  }
+  return sortedObj;
+}
+
+export function normalizeValue(key: string, val: unknown): unknown {
+  // Strictly distinguish null vs empty string vs undefined
+  if (val === null) {
+    return { __type: 'null' };
+  }
+  if (val === undefined) {
+    return { __type: 'undefined' };
+  }
+
+  if (JSON_COLUMNS.has(key)) {
+    if (typeof val === 'string') {
+      try {
+        const parsed = JSON.parse(val);
+        return canonicalizeJson(parsed);
+      } catch {
+        return val;
+      }
+    }
+    return canonicalizeJson(val);
+  }
+
+  if (DATE_COLUMNS.has(key)) {
+    if (val instanceof Date) {
+      return val.toISOString();
+    }
+    if (typeof val === 'string' && val.trim() !== '') {
+      const ms = Date.parse(val);
+      if (!isNaN(ms)) {
+        return new Date(ms).toISOString();
+      }
+    }
+    return val;
+  }
+
+  // Boolean normalization (e.g. 0/1 in SQLite vs false/true in Postgres)
+  if (typeof val === 'number' && (val === 0 || val === 1) && (key === 'executed_once' || key.startsWith('is_') || key.startsWith('has_'))) {
+    return Boolean(val);
+  }
+
+  if (typeof val === 'number') {
+    return val;
+  }
+
+  if (typeof val === 'boolean') {
+    return val;
+  }
+
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return canonicalizeJson(parsed);
+      } catch {
+        // Not valid JSON, keep as string
+      }
+    }
+    return val;
+  }
+
+  if (Array.isArray(val)) {
+    return val.map((item) => normalizeValue(key, item));
+  }
+
+  if (typeof val === 'object') {
+    return canonicalizeJson(val);
+  }
+
+  return String(val);
+}
+
+export function extractWorkspaceName(row: Record<string, unknown>): string {
+  if (typeof row.name === 'string' && row.name.trim()) return row.name.trim().slice(0, 120);
+  if (typeof row.state_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.state_json) as { company?: { name?: unknown } };
+      if (typeof parsed?.company?.name === 'string' && parsed.company.name.trim()) {
+        return parsed.company.name.trim().slice(0, 120);
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof row.state_json === 'object' && row.state_json !== null) {
+    const parsed = row.state_json as { company?: { name?: unknown } };
+    if (typeof parsed?.company?.name === 'string' && parsed.company.name.trim()) {
+      return parsed.company.name.trim().slice(0, 120);
+    }
+  }
+  return 'Основная компания';
+}
+
+export function normalizeRow(table: string, rawRow: Record<string, unknown>): Record<string, unknown> {
+  const norm: Record<string, unknown> = {};
+
+  for (const [key, val] of Object.entries(rawRow)) {
+    norm[key] = normalizeValue(key, val);
+  }
+
+  // Handle workspaces: if name is not present in row, extract from state_json
+  if (table === 'workspaces' && (norm.name === undefined || norm.name === null || norm.name === '')) {
+    norm.name = extractWorkspaceName(rawRow);
+  }
+
+  // Handle approvals: executed_once boolean normalization
+  if (table === 'approvals' && 'executed_once' in rawRow) {
+    norm.executed_once = Boolean(rawRow.executed_once);
+  }
+
+  return norm;
+}
+
+export function computeCanonicalRecordHash(table: string, rawRow: Record<string, unknown>): string {
+  const norm = normalizeRow(table, rawRow);
+  const sortedKeys = Object.keys(norm).sort();
+  const canonicalObj: Record<string, unknown> = {};
+  for (const k of sortedKeys) {
+    canonicalObj[k] = norm[k];
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalObj), 'utf8').digest('hex');
 }
 
 function tableExists(db: DatabaseSync, tableName: string): boolean {
@@ -54,21 +266,6 @@ function tableExists(db: DatabaseSync, tableName: string): boolean {
 function safeSelectAll(db: DatabaseSync, tableName: string): Array<Record<string, unknown>> {
   if (!tableExists(db, tableName)) return [];
   return db.prepare(`SELECT * FROM ${tableName}`).all() as Array<Record<string, unknown>>;
-}
-
-function extractWorkspaceName(row: Record<string, unknown>): string {
-  if (typeof row.name === 'string' && row.name.trim()) return row.name.trim().slice(0, 120);
-  if (typeof row.state_json === 'string') {
-    try {
-      const parsed = JSON.parse(row.state_json) as { company?: { name?: unknown } };
-      if (typeof parsed?.company?.name === 'string' && parsed.company.name.trim()) {
-        return parsed.company.name.trim().slice(0, 120);
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-  return 'Основная компания';
 }
 
 export function inspectSqliteSnapshot(sqlitePath: string): { dryRun: true; tables: Record<string, number> } {
@@ -89,23 +286,171 @@ export function inspectSqliteSnapshot(sqlitePath: string): { dryRun: true; table
   return { dryRun: true, tables };
 }
 
+/**
+ * P0.1 Full Record-level SHA-256 Migration Integrity Verification:
+ * Compares every single record between SQLite and PostgreSQL across all 15 tables.
+ * Validates matched count, detects missing records, extra records, content mismatches,
+ * tenant mismatches, and specific JSON/field diffs.
+ */
 export async function verifyMigrationIntegrity(
   sqlitePath: string,
   pool: PgPoolLike,
-): Promise<{ ok: boolean; mismatches: Array<{ table: string; sqliteCount: number; postgresCount: number }> }> {
-  const sqliteSummary = inspectSqliteSnapshot(sqlitePath);
-  const mismatches: Array<{ table: string; sqliteCount: number; postgresCount: number }> = [];
+): Promise<IntegrityVerificationResult> {
+  const sqlite = new DatabaseSync(sqlitePath, { readOnly: true });
+  const tablesReport: Record<string, TableIntegrityReport> = {};
+  const mismatches: RecordMismatchDetail[] = [];
 
-  for (const tbl of TABLES_IN_ORDER) {
-    const sqliteCount = sqliteSummary.tables[tbl] ?? 0;
-    const pgRes = await pool.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM ${tbl}`);
-    const postgresCount = Number(pgRes.rows[0]?.cnt ?? 0);
-    if (postgresCount < sqliteCount) {
-      mismatches.push({ table: tbl, sqliteCount, postgresCount });
+  let totalSqlite = 0;
+  let totalPostgres = 0;
+  let totalMatched = 0;
+
+  try {
+    for (const tbl of TABLES_IN_ORDER) {
+      const sqliteRows = safeSelectAll(sqlite, tbl);
+      let pgRows: Array<Record<string, unknown>> = [];
+      try {
+        const pgRes = await pool.query<Record<string, unknown>>(`SELECT * FROM ${tbl}`);
+        pgRows = pgRes.rows;
+      } catch (err) {
+        mismatches.push({
+          table: tbl,
+          type: 'DATA_MISMATCH',
+          message: `Failed to query table ${tbl} in PostgreSQL: ${(err as Error).message}`,
+        });
+        tablesReport[tbl] = {
+          table: tbl,
+          sqliteCount: sqliteRows.length,
+          postgresCount: 0,
+          matchedCount: 0,
+          missingCount: sqliteRows.length,
+          extraCount: 0,
+          mismatchCount: 0,
+          status: 'FAILED',
+        };
+        continue;
+      }
+
+      totalSqlite += sqliteRows.length;
+      totalPostgres += pgRows.length;
+
+      const sqliteMap = new Map<string, { row: Record<string, unknown>; hash: string; norm: Record<string, unknown> }>();
+      for (const r of sqliteRows) {
+        const pk = getRecordPrimaryKey(tbl, r);
+        const norm = normalizeRow(tbl, r);
+        const sortedKeys = Object.keys(norm).sort();
+        const can: Record<string, unknown> = {};
+        for (const k of sortedKeys) can[k] = norm[k];
+        const hash = crypto.createHash('sha256').update(JSON.stringify(can), 'utf8').digest('hex');
+        sqliteMap.set(pk, { row: r, hash, norm });
+      }
+
+      const pgMap = new Map<string, { row: Record<string, unknown>; hash: string; norm: Record<string, unknown> }>();
+      for (const r of pgRows) {
+        const pk = getRecordPrimaryKey(tbl, r);
+        const norm = normalizeRow(tbl, r);
+        const sortedKeys = Object.keys(norm).sort();
+        const can: Record<string, unknown> = {};
+        for (const k of sortedKeys) can[k] = norm[k];
+        const hash = crypto.createHash('sha256').update(JSON.stringify(can), 'utf8').digest('hex');
+        pgMap.set(pk, { row: r, hash, norm });
+      }
+
+      let matchedCount = 0;
+      let missingCount = 0;
+      let extraCount = 0;
+      let mismatchCount = 0;
+
+      // 1. Check all SQLite records against PostgreSQL
+      for (const [pk, sData] of sqliteMap.entries()) {
+        const pData = pgMap.get(pk);
+        if (!pData) {
+          missingCount++;
+          mismatches.push({
+            table: tbl,
+            pk,
+            type: 'MISSING_IN_POSTGRES',
+            message: `Record ${pk} in table ${tbl} is present in SQLite but missing in PostgreSQL`,
+            sqliteCount: sqliteRows.length,
+            postgresCount: pgRows.length,
+            sqliteHash: sData.hash,
+            sqliteRow: sData.row,
+          });
+          continue;
+        }
+
+        if (sData.hash === pData.hash) {
+          matchedCount++;
+          totalMatched++;
+        } else {
+          mismatchCount++;
+          // Compute field diffs
+          const diff: Record<string, { sqlite: unknown; postgres: unknown }> = {};
+          const allKeys = Array.from(new Set([...Object.keys(sData.norm), ...Object.keys(pData.norm)]));
+          for (const k of allKeys) {
+            if (JSON.stringify(sData.norm[k]) !== JSON.stringify(pData.norm[k])) {
+              diff[k] = { sqlite: sData.norm[k], postgres: pData.norm[k] };
+            }
+          }
+
+          const isTenantMismatch = diff['workspace_id'] !== undefined;
+          const type = isTenantMismatch ? 'TENANT_MISMATCH' : 'DATA_MISMATCH';
+
+          mismatches.push({
+            table: tbl,
+            pk,
+            type,
+            message: `Record ${pk} in table ${tbl} has differing content: fields changed: [${Object.keys(diff).join(', ')}]`,
+            sqliteCount: sqliteRows.length,
+            postgresCount: pgRows.length,
+            sqliteHash: sData.hash,
+            postgresHash: pData.hash,
+            sqliteRow: sData.row,
+            postgresRow: pData.row,
+            diff,
+          });
+        }
+      }
+
+      // 2. Check for extra PostgreSQL records not in SQLite
+      for (const [pk, pData] of pgMap.entries()) {
+        if (!sqliteMap.has(pk)) {
+          extraCount++;
+          mismatches.push({
+            table: tbl,
+            pk,
+            type: 'EXTRA_IN_POSTGRES',
+            message: `Record ${pk} in table ${tbl} is present in PostgreSQL but not in SQLite`,
+            sqliteCount: sqliteRows.length,
+            postgresCount: pgRows.length,
+            postgresHash: pData.hash,
+            postgresRow: pData.row,
+          });
+        }
+      }
+
+      tablesReport[tbl] = {
+        table: tbl,
+        sqliteCount: sqliteRows.length,
+        postgresCount: pgRows.length,
+        matchedCount,
+        missingCount,
+        extraCount,
+        mismatchCount,
+        status: missingCount === 0 && extraCount === 0 && mismatchCount === 0 ? 'PASSED' : 'FAILED',
+      };
     }
+  } finally {
+    sqlite.close();
   }
 
-  return { ok: mismatches.length === 0, mismatches };
+  return {
+    ok: mismatches.length === 0,
+    tables: tablesReport,
+    mismatches,
+    totalSqliteRecords: totalSqlite,
+    totalPostgresRecords: totalPostgres,
+    totalMatchedRecords: totalMatched,
+  };
 }
 
 export async function migrateSqliteToPostgres(options: {
@@ -431,6 +776,7 @@ export async function migrateSqliteToPostgres(options: {
       inserted,
       integrityOk: integrity.ok,
       integrityMismatches: integrity.mismatches,
+      integrityReport: integrity.tables,
     };
   } finally {
     if (ownedPool) {
@@ -441,7 +787,6 @@ export async function migrateSqliteToPostgres(options: {
 
 async function runCli() {
   const args = new Set(process.argv.slice(2));
-  const dryRun = !args.has('--apply');
   const sqlitePath =
     process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), 'data', 'company-os.sqlite');
 
@@ -450,10 +795,57 @@ async function runCli() {
     process.exit(1);
   }
 
+  // CLI commands: --inspect, --migrate, --apply, --verify, --resume, --report
+  const isInspect = args.has('--inspect');
+  const isVerify = args.has('--verify');
+  const isReport = args.has('--report');
+  const isResume = args.has('--resume');
+  const isApply = args.has('--apply') || args.has('--migrate') || isResume;
+
+  if (isInspect) {
+    const snapshot = inspectSqliteSnapshot(sqlitePath);
+    console.log('SQLite Snapshot (Inspect mode):');
+    console.log(JSON.stringify(snapshot, null, 2));
+    return;
+  }
+
+  if (isVerify) {
+    const pgConfig = buildCloudSqlPoolConfig();
+    if (!pgConfig) {
+      console.error('PostgreSQL configuration not found in environment.');
+      process.exit(1);
+    }
+    const pool = new Pool(pgConfig);
+    try {
+      const integrity = await verifyMigrationIntegrity(sqlitePath, pool as unknown as PgPoolLike);
+      console.log('Integrity Verification Result:');
+      console.log(JSON.stringify(integrity, null, 2));
+      if (!integrity.ok) {
+        process.exit(1);
+      }
+    } finally {
+      await pool.end();
+    }
+    return;
+  }
+
+  const dryRun = !isApply;
   const summary = await migrateSqliteToPostgres({ sqlitePath, dryRun });
-  console.log('Migration summary:', JSON.stringify(summary, null, 2));
+
+  if (isReport) {
+    console.log(JSON.stringify(summary, null, 2));
+  } else {
+    console.log('Migration summary:', JSON.stringify({
+      dryRun: summary.dryRun,
+      tables: summary.tables,
+      inserted: summary.inserted,
+      integrityOk: summary.integrityOk,
+      mismatchCount: summary.integrityMismatches.length,
+    }, null, 2));
+  }
+
   if (!dryRun && !summary.integrityOk) {
-    console.error('Migration integrity mismatches detected:', summary.integrityMismatches);
+    console.error('Migration integrity mismatches detected:', JSON.stringify(summary.integrityMismatches, null, 2));
     process.exit(1);
   }
 }

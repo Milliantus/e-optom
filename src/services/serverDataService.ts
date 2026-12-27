@@ -31,11 +31,110 @@ const MERGEABLE_ARRAY_KEYS: Array<keyof WorkspaceState> = [
   'edges',
 ];
 
+export type MergeConflictType =
+  | 'FIELD_VALUE_CONFLICT'
+  | 'DELETE_VS_UPDATE'
+  | 'UPDATE_VS_DELETE'
+  | 'DUPLICATE_ID_ADDITION';
+
+export interface DetailedConflictRecord {
+  collection: string;
+  id: string;
+  conflictType: MergeConflictType;
+  conflictingFields?: string[];
+  baseVersion?: Record<string, unknown> | null;
+  localVersion?: Record<string, unknown> | null;
+  serverVersion?: Record<string, unknown> | null;
+  resolvedWith: 'server' | 'local' | 'merged';
+}
+
 function timestampOf(rec: Record<string, unknown>): number {
   const raw = rec.updatedAt || rec.timestamp || rec.createdAt || rec.date;
   if (typeof raw !== 'string') return 0;
   const t = Date.parse(raw);
   return Number.isFinite(t) ? t : 0;
+}
+
+function mergeRecordThreeWay<T extends Record<string, unknown>>(
+  b: T | undefined,
+  l: T,
+  s: T,
+  collectionName: string,
+  conflictedCollections: string[],
+  conflicts: DetailedConflictRecord[],
+): T {
+  const merged = { ...s } as T;
+  const id = String((s as Record<string, unknown>).id || (l as Record<string, unknown>).id || (b as Record<string, unknown> | undefined)?.id || 'unknown');
+
+  if (!b) {
+    // Concurrent addition with same ID
+    const conflictingFields = Object.keys({ ...l, ...s }).filter(
+      (k) => JSON.stringify(l[k]) !== JSON.stringify(s[k]),
+    );
+    if (conflictingFields.length > 0) {
+      conflicts.push({
+        collection: collectionName,
+        id,
+        conflictType: 'DUPLICATE_ID_ADDITION',
+        conflictingFields,
+        baseVersion: null,
+        localVersion: l,
+        serverVersion: s,
+        resolvedWith: 'server',
+      });
+      conflictedCollections.push(collectionName);
+    }
+    return s;
+  }
+
+  const allKeys = Array.from(new Set([...Object.keys(b), ...Object.keys(l), ...Object.keys(s)]));
+  const conflictingFields: string[] = [];
+
+  for (const k of allKeys) {
+    const bVal = b[k];
+    const lVal = l[k];
+    const sVal = s[k];
+
+    const lChanged = JSON.stringify(lVal) !== JSON.stringify(bVal);
+    const sChanged = JSON.stringify(sVal) !== JSON.stringify(bVal);
+
+    if (!lChanged && !sChanged) {
+      // Neither modified this field
+      (merged as Record<string, unknown>)[k] = sVal !== undefined ? sVal : bVal;
+    } else if (lChanged && !sChanged) {
+      // Only local modified this field -> accept local modification
+      (merged as Record<string, unknown>)[k] = lVal;
+    } else if (!lChanged && sChanged) {
+      // Only server modified this field -> accept server modification
+      (merged as Record<string, unknown>)[k] = sVal;
+    } else {
+      // Both modified this field
+      if (JSON.stringify(lVal) === JSON.stringify(sVal)) {
+        // Both changed to the identical value -> clean!
+        (merged as Record<string, unknown>)[k] = sVal;
+      } else {
+        // Conflicting edits on the same field
+        conflictingFields.push(k);
+        (merged as Record<string, unknown>)[k] = sVal; // server authoritative fallback
+      }
+    }
+  }
+
+  if (conflictingFields.length > 0) {
+    conflicts.push({
+      collection: collectionName,
+      id,
+      conflictType: 'FIELD_VALUE_CONFLICT',
+      conflictingFields,
+      baseVersion: b,
+      localVersion: l,
+      serverVersion: s,
+      resolvedWith: 'server',
+    });
+    conflictedCollections.push(collectionName);
+  }
+
+  return merged;
 }
 
 function mergeArrayById<T extends Record<string, unknown>>(
@@ -44,37 +143,107 @@ function mergeArrayById<T extends Record<string, unknown>>(
   serverArr: T[],
   collectionName: string,
   conflictedCollections: string[],
+  conflicts: DetailedConflictRecord[],
 ): T[] {
-  const baseMap = new Map(baseArr.map((r) => [String(r.id), JSON.stringify(r)]));
+  const baseMap = new Map(baseArr.map((r) => [String(r.id), r]));
   const localMap = new Map(localArr.map((r) => [String(r.id), r]));
   const serverMap = new Map(serverArr.map((r) => [String(r.id), r]));
-  const allIds = new Set<string>([...localMap.keys(), ...serverMap.keys()]);
+  const allIds = new Set<string>([...baseMap.keys(), ...localMap.keys(), ...serverMap.keys()]);
 
   const nextList: T[] = [];
   for (const id of allIds) {
-    const bStr = baseMap.get(id);
+    const b = baseMap.get(id);
     const l = localMap.get(id);
     const s = serverMap.get(id);
-    const lStr = l ? JSON.stringify(l) : undefined;
-    const sStr = s ? JSON.stringify(s) : undefined;
 
-    if (lStr === sStr) {
-      if (s) nextList.push(s);
-    } else if (baseArr.length > 0 && lStr === bStr) {
-      if (s) nextList.push(s);
-    } else if (baseArr.length > 0 && sStr === bStr) {
-      if (l) nextList.push(l);
-    } else if (!s && l && !baseMap.has(id)) {
-      nextList.push(l);
-    } else if (!l && s && !baseMap.has(id)) {
-      nextList.push(s);
-    } else if (l && s) {
-      conflictedCollections.push(collectionName);
-      nextList.push(timestampOf(l) >= timestampOf(s) ? l : s);
-    } else if (s) {
-      nextList.push(s);
-    } else if (l) {
-      nextList.push(l);
+    // Case 1: Exists in both local and server
+    if (l && s) {
+      if (!b) {
+        // Concurrent add of same ID
+        if (JSON.stringify(l) === JSON.stringify(s)) {
+          nextList.push(s);
+        } else {
+          conflicts.push({
+            collection: collectionName,
+            id,
+            conflictType: 'DUPLICATE_ID_ADDITION',
+            baseVersion: null,
+            localVersion: l,
+            serverVersion: s,
+            resolvedWith: 'server',
+          });
+          conflictedCollections.push(collectionName);
+          nextList.push(s);
+        }
+      } else {
+        // Exists in base, local, and server -> field-level 3-way merge!
+        const mergedRecord = mergeRecordThreeWay(
+          b,
+          l,
+          s,
+          collectionName,
+          conflictedCollections,
+          conflicts,
+        );
+        nextList.push(mergedRecord);
+      }
+      continue;
+    }
+
+    // Case 2: In local only
+    if (l && !s) {
+      if (!b) {
+        // Clean local addition
+        nextList.push(l);
+      } else {
+        // Deleted on server! Did local update it?
+        const localUpdated = JSON.stringify(l) !== JSON.stringify(b);
+        if (localUpdated) {
+          // UPDATE_VS_DELETE conflict! Preserve local record so work is not lost silently
+          conflicts.push({
+            collection: collectionName,
+            id,
+            conflictType: 'UPDATE_VS_DELETE',
+            baseVersion: b,
+            localVersion: l,
+            serverVersion: null,
+            resolvedWith: 'local',
+          });
+          conflictedCollections.push(collectionName);
+          nextList.push(l);
+        } else {
+          // Clean server delete (local did not touch it) -> delete accepted
+        }
+      }
+      continue;
+    }
+
+    // Case 3: In server only
+    if (!l && s) {
+      if (!b) {
+        // Clean server addition
+        nextList.push(s);
+      } else {
+        // Deleted locally! Did server update it?
+        const serverUpdated = JSON.stringify(s) !== JSON.stringify(b);
+        if (serverUpdated) {
+          // DELETE_VS_UPDATE conflict! Preserve server record so work is not lost silently
+          conflicts.push({
+            collection: collectionName,
+            id,
+            conflictType: 'DELETE_VS_UPDATE',
+            baseVersion: b,
+            localVersion: null,
+            serverVersion: s,
+            resolvedWith: 'server',
+          });
+          conflictedCollections.push(collectionName);
+          nextList.push(s);
+        } else {
+          // Clean local delete (server did not touch it) -> delete accepted
+        }
+      }
+      continue;
     }
   }
   return nextList;
@@ -107,18 +276,37 @@ function mergeValueThreeWay<T>(
   serverVal: T,
   sectionName: string,
   conflictedCollections: string[],
+  conflicts: DetailedConflictRecord[],
 ): T {
   const lStr = JSON.stringify(localVal);
   const sStr = JSON.stringify(serverVal);
   if (lStr === sStr) return serverVal;
   if (baseVal === undefined) {
     conflictedCollections.push(sectionName);
+    conflicts.push({
+      collection: sectionName,
+      id: sectionName,
+      conflictType: 'FIELD_VALUE_CONFLICT',
+      baseVersion: null,
+      localVersion: localVal as Record<string, unknown>,
+      serverVersion: serverVal as Record<string, unknown>,
+      resolvedWith: 'server',
+    });
     return serverVal;
   }
   const bStr = JSON.stringify(baseVal);
   if (lStr === bStr) return serverVal;
   if (sStr === bStr) return localVal;
   conflictedCollections.push(sectionName);
+  conflicts.push({
+    collection: sectionName,
+    id: sectionName,
+    conflictType: 'FIELD_VALUE_CONFLICT',
+    baseVersion: baseVal as Record<string, unknown>,
+    localVersion: localVal as Record<string, unknown>,
+    serverVersion: serverVal as Record<string, unknown>,
+    resolvedWith: 'server',
+  });
   return serverVal;
 }
 
@@ -131,12 +319,18 @@ export function mergeWorkspaceStates(
   base: WorkspaceState | null,
   local: WorkspaceState,
   server: WorkspaceState,
-): { merged: WorkspaceState; hasHardConflict: boolean; conflictedCollections: string[] } {
+): {
+  merged: WorkspaceState;
+  hasHardConflict: boolean;
+  conflictedCollections: string[];
+  conflicts: DetailedConflictRecord[];
+} {
   const merged: WorkspaceState = {
     ...server,
     lastUpdatedAt: new Date().toISOString(),
   };
   const conflictedCollections: string[] = [];
+  const conflicts: DetailedConflictRecord[] = [];
 
   for (const key of MERGEABLE_ARRAY_KEYS) {
     const baseArr = base ? (base[key] as unknown as Array<Record<string, unknown>>) : [];
@@ -148,6 +342,7 @@ export function mergeWorkspaceStates(
       serverArr,
       String(key),
       conflictedCollections,
+      conflicts,
     );
   }
 
@@ -157,6 +352,7 @@ export function mergeWorkspaceStates(
     server.company,
     'company',
     conflictedCollections,
+    conflicts,
   );
 
   merged.auditLog = mergeAppendOnlyById(server.auditLog, local.auditLog, 'desc', 200);
@@ -167,6 +363,7 @@ export function mergeWorkspaceStates(
     server.ai.permissions,
     'ai.permissions',
     conflictedCollections,
+    conflicts,
   );
   const mergedCommMode = mergeValueThreeWay(
     base?.ai.communicationMode,
@@ -174,6 +371,7 @@ export function mergeWorkspaceStates(
     server.ai.communicationMode,
     'ai.communicationMode',
     conflictedCollections,
+    conflicts,
   );
   const mergedRules = mergeArrayById(
     (base?.ai.workflowRules ?? []) as unknown as Array<Record<string, unknown>>,
@@ -181,6 +379,7 @@ export function mergeWorkspaceStates(
     server.ai.workflowRules as unknown as Array<Record<string, unknown>>,
     'ai.workflowRules',
     conflictedCollections,
+    conflicts,
   ) as unknown as WorkspaceState['ai']['workflowRules'];
 
   // Deep merge conversations & message threads cleanly
@@ -201,14 +400,21 @@ export function mergeWorkspaceStates(
       else mergedConversations.push(sConv);
     } else if (lConv && sConv) {
       const mergedMessages = mergeAppendOnlyById(sConv.messages, lConv.messages, 'asc', 200);
-      const latestConv = timestampOf(lConv as unknown as Record<string, unknown>) >=
-        timestampOf(sConv as unknown as Record<string, unknown>)
-        ? lConv
-        : sConv;
+      const { messages: _lMsgs, ...lConvFields } = lConv;
+      const { messages: _sMsgs, ...sConvFields } = sConv;
+      const { messages: _bMsgs, ...bConvFields } = (bConv ?? {}) as { messages?: unknown; [k: string]: unknown };
+      const mergedConvFields = mergeRecordThreeWay(
+        bConv ? (bConvFields as Record<string, unknown>) : undefined,
+        lConvFields as Record<string, unknown>,
+        sConvFields as Record<string, unknown>,
+        'ai.conversations',
+        conflictedCollections,
+        conflicts,
+      );
       mergedConversations.push({
-        ...latestConv,
+        ...mergedConvFields,
         messages: mergedMessages,
-      });
+      } as WorkspaceState['ai']['conversations'][number]);
     }
   }
 
@@ -230,8 +436,9 @@ export function mergeWorkspaceStates(
 
   return {
     merged,
-    hasHardConflict: conflictedCollections.length > 0,
+    hasHardConflict: conflictedCollections.length > 0 || conflicts.length > 0,
     conflictedCollections: Array.from(new Set(conflictedCollections)),
+    conflicts,
   };
 }
 

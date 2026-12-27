@@ -6,5 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
-data/
-
+/data/
+dist-server/
+.playwright-cli/

@@ -199,3 +199,147 @@ test('Scenario H3 (P2): concurrent company/permissions/rule conflict flagged and
   assert.equal(merged.ai.permissions.sensitive, 'approval');
 });
 
+test('Scenario P0.3.A: Independent field edits on the same record merge cleanly without conflict and without timestamp bias', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const targetId = base.tasks[0].id;
+  // Local modifies only description
+  local.tasks[0].description = 'Local specific notes';
+  // Server modifies only status
+  server.tasks[0].status = 'done';
+
+  const { merged, hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, false, 'Independent field changes must merge cleanly');
+  assert.equal(conflicts.length, 0);
+
+  const mergedTask = merged.tasks.find((t) => t.id === targetId);
+  assert.ok(mergedTask);
+  assert.equal(mergedTask.description, 'Local specific notes', 'Must preserve local description edit');
+  assert.equal(mergedTask.status, 'done', 'Must preserve server status edit');
+});
+
+test('Scenario P0.3.B: Delete vs Update produces DELETE_VS_UPDATE hard conflict and preserves data', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const targetId = base.tasks[0].id;
+  // Local deletes the task
+  local.tasks = local.tasks.filter((t) => t.id !== targetId);
+  // Server updates the task title concurrently
+  server.tasks[0].title = 'Server Updated Title';
+
+  const { merged, hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, true, 'Delete vs Update must trigger hard conflict');
+
+  const conf = conflicts.find((c) => c.id === targetId);
+  assert.ok(conf);
+  assert.equal(conf.conflictType, 'DELETE_VS_UPDATE');
+  assert.equal(conf.collection, 'tasks');
+  assert.ok(conf.baseVersion);
+  assert.equal(conf.localVersion, null);
+  assert.ok(conf.serverVersion);
+
+  // Server data must be preserved so information is not silently deleted
+  assert.ok(merged.tasks.some((t) => t.id === targetId && t.title === 'Server Updated Title'));
+});
+
+test('Scenario P0.3.C: Update vs Delete produces UPDATE_VS_DELETE hard conflict and preserves data', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const targetId = base.tasks[0].id;
+  // Local updates the task title concurrently
+  local.tasks[0].title = 'Local Updated Title';
+  // Server deletes the task
+  server.tasks = server.tasks.filter((t) => t.id !== targetId);
+
+  const { merged, hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, true, 'Update vs Delete must trigger hard conflict');
+
+  const conf = conflicts.find((c) => c.id === targetId);
+  assert.ok(conf);
+  assert.equal(conf.conflictType, 'UPDATE_VS_DELETE');
+  assert.equal(conf.collection, 'tasks');
+  assert.ok(conf.baseVersion);
+  assert.ok(conf.localVersion);
+  assert.equal(conf.serverVersion, null);
+
+  // Local data must be preserved so work is not silently lost
+  assert.ok(merged.tasks.some((t) => t.id === targetId && t.title === 'Local Updated Title'));
+});
+
+test('Scenario P0.3.D: Conflicting edits to same field produces FIELD_VALUE_CONFLICT with detailed field list', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const targetId = base.clients[0].id;
+  local.clients[0].city = 'Санкт-Петербург';
+  server.clients[0].city = 'Новосибирск';
+
+  const { hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, true);
+
+  const conf = conflicts.find((c) => c.id === targetId);
+  assert.ok(conf);
+  assert.equal(conf.conflictType, 'FIELD_VALUE_CONFLICT');
+  assert.deepEqual(conf.conflictingFields, ['city']);
+  assert.ok(conf.baseVersion);
+  assert.ok(conf.localVersion);
+  assert.ok(conf.serverVersion);
+});
+
+test('Scenario P0.3.E: Concurrent addition with same ID produces DUPLICATE_ID_ADDITION', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const newDealId = 'deal-concurrent-1';
+  local.deals.push({
+    ...base.deals[0],
+    id: newDealId,
+    title: 'Локальная сделка',
+    amount: 100000,
+  });
+  server.deals.push({
+    ...base.deals[0],
+    id: newDealId,
+    title: 'Серверная сделка',
+    amount: 250000,
+  });
+
+  const { hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, true);
+
+  const conf = conflicts.find((c) => c.id === newDealId);
+  assert.ok(conf);
+  assert.equal(conf.conflictType, 'DUPLICATE_ID_ADDITION');
+  assert.equal(conf.baseVersion, null);
+  assert.equal(conf.localVersion?.title, 'Локальная сделка');
+  assert.equal(conf.serverVersion?.title, 'Серверная сделка');
+});
+
+test('Scenario P0.3.F: Clean delete without concurrent edits is cleanly removed', () => {
+  const base = createSeedWorkspace();
+  const local = structuredClone(base);
+  const server = structuredClone(base);
+
+  const deletedLocallyId = base.tasks[0].id;
+  const deletedOnServerId = base.tasks[1].id;
+
+  // Local cleanly deletes task 0
+  local.tasks = local.tasks.filter((t) => t.id !== deletedLocallyId);
+  // Server cleanly deletes task 1
+  server.tasks = server.tasks.filter((t) => t.id !== deletedOnServerId);
+
+  const { merged, hasHardConflict, conflicts } = mergeWorkspaceStates(base, local, server);
+  assert.equal(hasHardConflict, false);
+  assert.equal(conflicts.length, 0);
+  assert.ok(!merged.tasks.some((t) => t.id === deletedLocallyId), 'Locally deleted task must be absent');
+  assert.ok(!merged.tasks.some((t) => t.id === deletedOnServerId), 'Server deleted task must be absent');
+});
+
