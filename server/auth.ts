@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import type { DbUser, UserRole } from './db.ts';
 import type { CompanyStorage } from './database/storage.ts';
+import { findPrototypePollutionKey } from './database/protectedTables.ts';
 
 export type RoleCapability =
   | 'read_data'
@@ -269,6 +270,66 @@ export function rejectIdentitySpoofing(req: AuthenticatedRequest, res: Response,
     }
   }
 
+  next();
+}
+
+/**
+ * Recursively blocks prototype-pollution keys (__proto__, constructor, prototype)
+ * anywhere inside JSON request bodies.
+ */
+export function rejectPrototypePollution(req: Request, res: Response, next: NextFunction): void {
+  if (!req.body || typeof req.body !== 'object') {
+    next();
+    return;
+  }
+  const dangerous = findPrototypePollutionKey(req.body);
+  if (dangerous) {
+    res.status(403).json({
+      error: `Запрещённый ключ "${dangerous}" в теле запроса.`,
+      code: 'PROTOTYPE_POLLUTION_ATTEMPT',
+    });
+    return;
+  }
+  next();
+}
+
+/**
+ * Defense-in-depth Origin check for state-changing requests carrying Origin header.
+ * Allows requests without Origin (server-to-server, CLI, tests) and matching hosts.
+ */
+export function validateMutationOrigin(req: Request, res: Response, next: NextFunction): void {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  // Inbound webhooks and worker push use cryptographic HMAC signatures instead of browser Origin
+  if (req.path.startsWith('/api/webhooks/') || req.path === '/api/worker/push') {
+    next();
+    return;
+  }
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') {
+    next();
+    return;
+  }
+  let originHost = '';
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    res.status(403).json({ error: 'Некорректный заголовок Origin.', code: 'INVALID_ORIGIN' });
+    return;
+  }
+  const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+    : '';
+  const host = (forwardedHost || req.headers.host || '').toLowerCase();
+  if (host && originHost !== host) {
+    res.status(403).json({
+      error: 'Кросс-доменный запрос отклонён политикой безопасности Origin.',
+      code: 'CROSS_ORIGIN_BLOCKED',
+    });
+    return;
+  }
   next();
 }
 

@@ -44,6 +44,7 @@ import type { PostgresPoolConfig } from './postgresConfig.ts';
 import {
   ALL_PROTECTED_TABLES,
   inspectProductionCredentialIssues,
+  redactSecretsForAudit,
   scrubSensitiveConnectionInfo,
 } from './protectedTables.ts';
 import type {
@@ -739,7 +740,29 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const wsId = assertValidWorkspaceId(workspaceId);
     const backup = await this.createBackup(`Перед импортом JSON (${actorId})`, wsId);
     const current = await this.getWorkspace(wsId);
-    const saved = await this.saveWorkspace(incomingState, current.version, wsId);
+    const sanitizedState: WorkspaceState = {
+      ...incomingState,
+      auditLog: current.state.auditLog,
+      ai: {
+        ...incomingState.ai,
+        events: current.state.ai.events,
+        agentAuditLog: current.state.ai.agentAuditLog,
+        permissions: {
+          ...incomingState.ai.permissions,
+          sensitive: incomingState.ai.permissions?.sensitive === 'denied' ? 'denied' : 'approval',
+        },
+        workflowRules: Array.isArray(incomingState.ai.workflowRules)
+          ? incomingState.ai.workflowRules.map((r) => ({
+              ...r,
+              autoRunLowRisk:
+                r.permissionLevel === 'sensitive' || r.permissionLevel === 'external_message'
+                  ? false
+                  : Boolean(r.autoRunLowRisk),
+            }))
+          : current.state.ai.workflowRules,
+      },
+    };
+    const saved = await this.saveWorkspace(sanitizedState, current.version, wsId);
     await this.appendAudit({
       workspaceId: wsId,
       actorType: 'user',
@@ -1423,6 +1446,8 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const wsId = assertValidWorkspaceId(entry.workspaceId);
     const id = genId('iaud');
     const timestamp = new Date().toISOString();
+    const safeSummary = redactSecretsForAudit(entry.resultSummary).slice(0, 1000);
+    const safeError = entry.errorMessage ? redactSecretsForAudit(entry.errorMessage).slice(0, 1000) : null;
     await this.withTenantTx(wsId, async (client) => {
       await client.query(
         `INSERT INTO immutable_audit
@@ -1443,12 +1468,12 @@ export class PostgresCompanyStorage implements CompanyStorage {
           entry.approvalId,
           entry.payloadHash,
           entry.status,
-          entry.resultSummary.slice(0, 1000),
-          entry.errorMessage ? entry.errorMessage.slice(0, 1000) : null,
+          safeSummary,
+          safeError,
         ],
       );
     });
-    return { id, timestamp, ...entry, workspaceId: wsId };
+    return { id, timestamp, ...entry, workspaceId: wsId, resultSummary: safeSummary, errorMessage: safeError };
   }
 
   async listAudit(workspaceId?: string, limit = 100): Promise<ImmutableAuditRecord[]> {

@@ -17,6 +17,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
 import { buildCloudSqlPoolConfig } from './postgresConfig.ts';
+import { scrubSensitiveConnectionInfo } from './protectedTables.ts';
 import type { PgPoolLike } from './postgresStorage.ts';
 
 export const TABLES_IN_ORDER = [
@@ -852,7 +853,8 @@ async function runCli() {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   runCli().catch((err) => {
-    console.error('Migration failed:', err);
+    const msg = scrubSensitiveConnectionInfo(err instanceof Error ? err.message : String(err));
+    console.error('Migration failed:', msg);
     process.exit(1);
   });
 }

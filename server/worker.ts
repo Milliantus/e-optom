@@ -4,6 +4,7 @@ import type { PersistentEventRecord, WorkflowStepLog } from './db.ts';
 import type { CompanyStorage } from './database/storage.ts';
 import { agentToolRegistry } from './agentTools.ts';
 import { analyzeEventWithAi } from './aiEventAnalyzer.ts';
+import { scrubSensitiveConnectionInfo } from './database/protectedTables.ts';
 import { detectCompanyAlerts } from '../src/services/agentContextService.ts';
 
 export interface WorkerStatus {
@@ -564,7 +565,7 @@ export class EventWorker {
       } catch (err) {
         errors.push({
           workspaceId: wsId,
-          error: err instanceof Error ? err.message : String(err),
+          error: scrubSensitiveConnectionInfo(err instanceof Error ? err.message : String(err)).slice(0, 240),
         });
       }
     }
@@ -766,7 +767,9 @@ export class EventWorker {
       await this.db.completeEvent(event.id, wsId);
       this.processedThisBoot += 1;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Сбой обработки события в воркере.';
+      const msg = scrubSensitiveConnectionInfo(
+        err instanceof Error ? err.message : 'Сбой обработки события в воркере.',
+      ).slice(0, 600);
       const nextStatus = await this.db.failEvent(event.id, msg, wsId);
       this.failedThisBoot += 1;
       await this.db.appendAudit({

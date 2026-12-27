@@ -158,6 +158,16 @@ test('P12.3.1: Static SQL Audit — Complete 16-table parity, strict fail-closed
     /FUNCTION\s+prevent_immutable_audit_mutation\(\)[\s\S]*?SET\s+search_path\s*=\s*public,\s*pg_temp/i,
     'prevent_immutable_audit_mutation must pin search_path = public, pg_temp',
   );
+  assert.match(
+    sqlWithoutComments,
+    /CREATE\s+TRIGGER\s+trg_immutable_audit_no_truncate[\s\S]*?BEFORE\s+TRUNCATE\s+ON\s+immutable_audit/i,
+    'immutable_audit must enforce a BEFORE TRUNCATE statement-level trigger',
+  );
+  assert.match(
+    sqlWithoutComments,
+    /\(\s*7\s*,\s*'p12_4_immutable_audit_truncate_guard_v7'\s*\)/i,
+    'schema_migrations must record v7 p12_4_immutable_audit_truncate_guard_v7',
+  );
 });
 
 test('P12.3.1: PostgresCompanyStorage.withTenantTx sets transaction-local workspace context, rejects blank IDs, and rolls back safely', async () => {
@@ -1040,6 +1050,13 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
     await storage.completeEvent(claimed.id, claimed.workspaceId);
     const doneEvt = await storage.getEventById(claimed.id, claimed.workspaceId);
     assert.equal(doneEvt?.status, 'completed');
+
+    // P12.4: immutable_audit must reject TRUNCATE as well as UPDATE/DELETE
+    await assert.rejects(
+      () => storage.withTenantTx(wsA, async (c) => c.query('TRUNCATE immutable_audit')),
+      /permission denied|immutable|cannot/i,
+      'TRUNCATE immutable_audit MUST be blocked for runtime role and by trigger',
+    );
 
     const health = await storage.checkHealth();
     assert.equal(health.ok, true);

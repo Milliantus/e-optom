@@ -129,5 +129,98 @@ export function inspectProductionCredentialIssues(env: NodeJS.ProcessEnv = proce
 export function scrubSensitiveConnectionInfo(message: string): string {
   return message
     .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, '[REDACTED_DATABASE_URL]')
-    .replace(/(password|pwd|secret|token)\s*[:=]\s*[^\s,;]+/gi, '$1=[REDACTED]');
+    .replace(/\/bot[0-9]+:[A-Za-z0-9_-]+/gi, '/bot[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bsk-[0-9A-Za-z_-]{16,}\b/g, '[REDACTED_API_KEY]')
+    .replace(/\bghp_[0-9A-Za-z]{20,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/(password|pwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*[^\s,;'"&]+/gi, '$1=[REDACTED]');
 }
+
+export function redactSecretsForAudit(text: string): string {
+  return scrubSensitiveConnectionInfo(text);
+}
+
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Recursively inspects parsed JSON values (bounded depth) for prototype-pollution keys.
+ * Uses Object.keys / Object.prototype.hasOwnProperty so inherited properties are ignored
+ * while own "__proto__" keys created by JSON.parse are caught.
+ */
+export function findPrototypePollutionKey(value: unknown, maxDepth = 12): string | null {
+  const visit = (node: unknown, depth: number, seen: WeakSet<object>): string | null => {
+    if (depth > maxDepth || !node || typeof node !== 'object') return null;
+    if (seen.has(node as object)) return null;
+    seen.add(node as object);
+
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        const hit = visit(node[i], depth + 1, seen);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    const keys = Object.getOwnPropertyNames(node);
+    for (const key of keys) {
+      if (DANGEROUS_OBJECT_KEYS.has(key)) return key;
+      const hit = visit((node as Record<string, unknown>)[key], depth + 1, seen);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return visit(value, 0, new WeakSet<object>());
+}
+
+/**
+ * Validates outbound HTTP(S) URLs against SSRF targets (loopback, link-local metadata, private RFC1918 ranges).
+ */
+export function validateSafeOutboundUrl(
+  rawUrl: string,
+  allowedHosts?: ReadonlySet<string>,
+): { valid: true; url: URL } | { valid: false; reason: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { valid: false, reason: 'Некорректный URL.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { valid: false, reason: 'Разрешены только протоколы http:// и https://.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: 'Учётные данные в URL запрещены.' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::'
+  ) {
+    return { valid: false, reason: `Хост ${host} заблокирован политикой защиты от SSRF.` };
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    const isPrivate =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168);
+    if (isPrivate) {
+      return { valid: false, reason: `Внутренний IP-адрес ${host} заблокирован политикой защиты от SSRF.` };
+    }
+  }
+  if (allowedHosts && allowedHosts.size > 0 && !allowedHosts.has(host)) {
+    return { valid: false, reason: `Хост ${host} не входит в список разрешённых доменов.` };
+  }
+  return { valid: true, url: parsed };
+}
+

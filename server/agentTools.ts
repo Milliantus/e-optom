@@ -7,6 +7,7 @@ import {
 import type { CompanyStorage } from './database/storage.ts';
 import { hasCapability, type RoleCapability } from './auth.ts';
 import { sendExternalMessage, type ChannelId } from './channels.ts';
+import { findPrototypePollutionKey, scrubSensitiveConnectionInfo } from './database/protectedTables.ts';
 import type { PermissionLevel, WorkflowActionType } from '../src/types/ai.ts';
 import type { DealStage, ModuleId, OrderStatus, TaskPriority, TaskStatus } from '../src/types/business.ts';
 
@@ -199,6 +200,15 @@ export class AgentToolRegistry {
       };
     }
 
+    const pollutedKey = findPrototypePollutionKey(params.args);
+    if (pollutedKey) {
+      return {
+        ok: false,
+        status: 'denied',
+        result: { error: `Отклонено: запрещённый ключ "${pollutedKey}" в аргументах инструмента ${tool.name}.` },
+      };
+    }
+
     // Scope idempotency keys strictly by workspaceId to prevent cross-tenant collisions
     const scopedIdemKey = params.idempotencyKey ? `${wsId}:${params.idempotencyKey}` : undefined;
     if (scopedIdemKey) {
@@ -264,7 +274,7 @@ export class AgentToolRegistry {
     const decision = await params.db.checkPolicy(tool.permissionLevel, wsId);
     const pHash = canonicalHash({ tool: tool.name, args: params.args });
 
-    if (decision === 'denied' && params.actor.type === 'agent') {
+    if (decision === 'denied' && (params.actor.type === 'agent' || params.actor.type === 'worker')) {
       await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
@@ -286,6 +296,49 @@ export class AgentToolRegistry {
         status: 'denied',
         result: { error: `Действие ${tool.name} запрещено политикой прав (${tool.permissionLevel}).` },
       };
+    }
+
+    // Verify bound single-use approval record in DB whenever approvalId is supplied with bypassApproval
+    if (params.actor.bypassApproval && params.actor.approvalId) {
+      const bound = await params.db.getApproval(params.actor.approvalId, wsId);
+      const validStatus = bound && (bound.status === 'executing' || bound.status === 'approved') && bound.executedOnce;
+      const expectedHash = bound
+        ? canonicalHash({
+            actionType: bound.actionType,
+            targetEntityId: bound.targetEntityId,
+            payload: bound.payload,
+          })
+        : '';
+      if (!bound || !validStatus || expectedHash !== bound.payloadHash) {
+        await params.db.appendAudit({
+          workspaceId: wsId,
+          actorType: params.actor.type,
+          actorId: params.actor.id,
+          initiatingEvent: `approval:${params.actor.approvalId}`,
+          targetModule: 'security',
+          targetEntityId: params.actor.approvalId,
+          operation: tool.name,
+          permissionLevel: tool.permissionLevel,
+          permissionDecision: 'denied_invalid_approval',
+          approvalId: params.actor.approvalId,
+          payloadHash: pHash,
+          status: 'denied',
+          resultSummary: `Отклонено выполнение ${tool.name}: одобрение ${params.actor.approvalId} недействительно или не привязано к этой рабочей области.`,
+          errorMessage: null,
+        });
+        return {
+          ok: false,
+          status: 'denied',
+          result: { error: 'Запрос одобрения недействителен, уже использован или не соответствует параметрам действия.' },
+        };
+      }
+      if (typeof bound.payload.toolName === 'string' && bound.payload.toolName !== tool.name) {
+        return {
+          ok: false,
+          status: 'denied',
+          result: { error: `Одобрение привязано к инструменту ${bound.payload.toolName}, а не к ${tool.name}.` },
+        };
+      }
     }
 
     // Force human approval when policy requires approval and actor lacks bound approval
@@ -367,7 +420,9 @@ export class AgentToolRegistry {
       }
       return { ok: true, status: 'executed', result };
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Ошибка выполнения инструмента.';
+      const message = scrubSensitiveConnectionInfo(
+        err instanceof Error ? err.message : 'Ошибка выполнения инструмента.',
+      ).slice(0, 400);
       await params.db.appendAudit({
         workspaceId: wsId,
         actorType: params.actor.type,
@@ -741,7 +796,18 @@ export class AgentToolRegistry {
         const ws = snap.state;
         const now = new Date().toISOString();
         const taskId = genId('tsk');
-        const assigneeId = str(args.assigneeId) || ws.employees.find((e) => e.status === 'active')?.id || '';
+        const requestedOrderId = str(args.relatedOrderId);
+        if (requestedOrderId && !ws.orders.some((o) => o.id === requestedOrderId)) {
+          throw new Error(`Связанный заказ ${requestedOrderId} не найден в текущей рабочей области.`);
+        }
+        const requestedClientId = str(args.relatedClientId);
+        if (requestedClientId && !ws.clients.some((c) => c.id === requestedClientId)) {
+          throw new Error(`Связанный клиент ${requestedClientId} не найден в текущей рабочей области.`);
+        }
+        const requestedAssigneeId = str(args.assigneeId);
+        const assigneeId = requestedAssigneeId && ws.employees.some((e) => e.id === requestedAssigneeId)
+          ? requestedAssigneeId
+          : ws.employees.find((e) => e.status === 'active')?.id || '';
         const newTask = {
           id: taskId,
           title: str(args.title, 200),
@@ -750,8 +816,8 @@ export class AgentToolRegistry {
           status: 'todo' as TaskStatus,
           priority: (VALID_TASK_PRIORITIES.includes(str(args.priority) as TaskPriority) ? str(args.priority) : 'medium') as TaskPriority,
           dueDate: str(args.dueDate) || new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10),
-          relatedOrderId: str(args.relatedOrderId) || undefined,
-          relatedClientId: str(args.relatedClientId) || undefined,
+          relatedOrderId: requestedOrderId || undefined,
+          relatedClientId: requestedClientId || undefined,
           description: str(args.description, 1500) || `Создано Company AI. ${str(args.reasoning)}`.trim(),
           createdAt: now,
           updatedAt: now,
@@ -1133,13 +1199,32 @@ export class AgentToolRegistry {
         const client = ws.clients.find((c) => c.id === conv.clientId);
         const bindings = await db.listChannelBindings(wsId);
         const boundExternalId = bindings.find((b) => b.channel === channelId && b.clientId === conv.clientId)?.externalId;
-        const recipient =
-          str(args.recipient) ||
-          (channelId === 'email'
+        const verifiedDefaultRecipient =
+          channelId === 'email'
             ? client?.email || ''
             : channelId === 'telegram' || channelId === 'whatsapp'
               ? boundExternalId || (channelId === 'whatsapp' ? client?.phone?.replace(/[^\d]/g, '') || '' : '')
-              : conv.clientId);
+              : conv.clientId;
+        const requestedRecipient = str(args.recipient, 200);
+        // Prevent prompt-injection recipient hijacking: override must match verified client binding
+        let recipient = verifiedDefaultRecipient;
+        if (requestedRecipient) {
+          const allowedRecipients = new Set<string>(
+            [
+              client?.email?.trim().toLowerCase(),
+              boundExternalId?.trim(),
+              channelId === 'whatsapp' ? client?.phone?.replace(/[^\d]/g, '') : undefined,
+              conv.clientId,
+            ].filter((v): v is string => Boolean(v)),
+          );
+          const normReq = channelId === 'email' ? requestedRecipient.toLowerCase() : requestedRecipient;
+          if (!allowedRecipients.has(normReq)) {
+            throw new Error(
+              'Отклонено: получатель сообщения не совпадает с привязанным контактом клиента (защита от подмены получателя).',
+            );
+          }
+          recipient = requestedRecipient;
+        }
 
         const delivery = await sendExternalMessage({
           channel: channelId,
@@ -1227,6 +1312,10 @@ export class AgentToolRegistry {
         if (!VALID_TRIGGERS.has(trigger)) {
           throw new Error(`Неизвестный триггер автоматизации: ${trigger}.`);
         }
+        const permLevel = str(args.permissionLevel) || 'write';
+        if (!['write', 'workflow', 'external_message', 'sensitive'].includes(permLevel)) {
+          throw new Error(`Недопустимый уровень прав для автоматизации: ${permLevel}.`);
+        }
         const snap = await db.getWorkspace(wsId);
         const ws = snap.state;
         const rule = {
@@ -1235,7 +1324,7 @@ export class AgentToolRegistry {
           description: str(args.description, 500) || str(args.actionSummary, 500),
           trigger: trigger as typeof ws.ai.workflowRules[number]['trigger'],
           enabled: true,
-          permissionLevel: (str(args.permissionLevel) || 'write') as PermissionLevel,
+          permissionLevel: permLevel as PermissionLevel,
           actionType: 'create_task' as WorkflowActionType,
           actionSummary: str(args.actionSummary, 300),
           autoRunLowRisk: false,

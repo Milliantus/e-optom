@@ -355,7 +355,8 @@ export function mergeWorkspaceStates(
     conflicts,
   );
 
-  merged.auditLog = mergeAppendOnlyById(server.auditLog, local.auditLog, 'desc', 200);
+  // Keep audit log server-authoritative (prevents conflict auto-merge 403 and log tampering)
+  merged.auditLog = server.auditLog;
 
   const mergedPermissions = mergeValueThreeWay(
     base?.ai.permissions,
@@ -429,8 +430,8 @@ export function mergeWorkspaceStates(
     workflowRules: mergedRules,
     conversations: mergedConversations,
     approvals: server.ai.approvals,
-    events: mergeAppendOnlyById(server.ai.events, local.ai.events, 'desc', 100),
-    agentAuditLog: mergeAppendOnlyById(server.ai.agentAuditLog, local.ai.agentAuditLog, 'desc', 200),
+    events: server.ai.events,
+    agentAuditLog: server.ai.agentAuditLog,
     chatHistory: mergeAppendOnlyById(server.ai.chatHistory, local.ai.chatHistory, 'asc', 40),
   };
 

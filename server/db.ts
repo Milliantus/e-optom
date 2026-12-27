@@ -15,6 +15,7 @@ import type {
 } from '../src/types/ai.ts';
 import type { ModuleId, WorkspaceState } from '../src/types/business.ts';
 import type { CompanyStorage } from './database/storage.ts';
+import { redactSecretsForAudit, scrubSensitiveConnectionInfo } from './database/protectedTables.ts';
 
 export type UserRole = 'owner' | 'admin' | 'manager' | 'employee';
 export type MemoryKind = 'knowledge' | 'operational' | 'conversation';
@@ -231,8 +232,12 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
-  const [salt, keyHex] = stored.split(':');
-  if (!salt || !keyHex) return false;
+  if (typeof password !== 'string' || !password || password.length > 256) return false;
+  if (typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!/^[0-9a-f]{32}$/i.test(salt) || !/^[0-9a-f]{128}$/i.test(keyHex)) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const storedBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== storedBuf.length) return false;
@@ -704,7 +709,7 @@ export class CompanyDatabase implements CompanyStorage {
         path: path.basename(this.dbPath),
         version: 0,
         backupsCount: 0,
-        error: err instanceof Error ? err.message : 'Ошибка проверки SQLite',
+        error: scrubSensitiveConnectionInfo(err instanceof Error ? err.message : 'Ошибка проверки SQLite'),
       };
     }
   }
@@ -857,7 +862,31 @@ export class CompanyDatabase implements CompanyStorage {
       throw new Error('Импортируемый JSON не соответствует схеме WorkspaceState.');
     }
     this.createBackup('Перед импортом/миграцией JSON', workspaceId);
-    const saved = this.saveWorkspace(rawState, undefined, workspaceId);
+    const current = this.getWorkspace(workspaceId);
+    // Preserve server-authoritative audit logs & events and enforce sensitive approval invariant
+    const sanitizedState: WorkspaceState = {
+      ...rawState,
+      auditLog: current.state.auditLog,
+      ai: {
+        ...rawState.ai,
+        events: current.state.ai.events,
+        agentAuditLog: current.state.ai.agentAuditLog,
+        permissions: {
+          ...rawState.ai.permissions,
+          sensitive: rawState.ai.permissions?.sensitive === 'denied' ? 'denied' : 'approval',
+        },
+        workflowRules: Array.isArray(rawState.ai.workflowRules)
+          ? rawState.ai.workflowRules.map((r) => ({
+              ...r,
+              autoRunLowRisk:
+                r.permissionLevel === 'sensitive' || r.permissionLevel === 'external_message'
+                  ? false
+                  : Boolean(r.autoRunLowRisk),
+            }))
+          : current.state.ai.workflowRules,
+      },
+    };
+    const saved = this.saveWorkspace(sanitizedState, current.version, workspaceId);
     this.appendAudit({
       workspaceId,
       actorType: 'user',
@@ -1057,13 +1086,29 @@ export class CompanyDatabase implements CompanyStorage {
     maxAttempts?: number;
   }): { event: PersistentEventRecord; deduplicated: boolean } {
     const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
-    const idemKey = input.idempotencyKey?.trim() || `${wsId}:${input.type}:${input.entityId ?? 'none'}:${canonicalHash({ title: input.title, payload: input.payload ?? {} }).slice(0, 16)}`;
+    const rawIdemKey = input.idempotencyKey?.trim() || `${wsId}:${input.type}:${input.entityId ?? 'none'}:${canonicalHash({ title: input.title, payload: input.payload ?? {} }).slice(0, 16)}`;
 
-    const existing = this.db
-      .prepare('SELECT * FROM events WHERE idempotency_key = ?')
-      .get(idemKey) as Record<string, unknown> | undefined;
-    if (existing) {
-      return { event: mapEventRow(existing), deduplicated: true };
+    // Always check within the caller's workspace first — NEVER return another tenant's event row
+    const existingOwn = this.db
+      .prepare('SELECT * FROM events WHERE idempotency_key = ? AND workspace_id = ?')
+      .get(rawIdemKey, wsId) as Record<string, unknown> | undefined;
+    if (existingOwn) {
+      return { event: mapEventRow(existingOwn), deduplicated: true };
+    }
+
+    let idemKey = rawIdemKey;
+    const existingOther = this.db
+      .prepare('SELECT 1 AS hit FROM events WHERE idempotency_key = ? AND workspace_id != ?')
+      .get(rawIdemKey, wsId) as { hit: number } | undefined;
+    if (existingOther) {
+      // Namespace key on cross-tenant collision so neither tenant leaks nor blocks the other
+      idemKey = `${wsId}::${rawIdemKey}`;
+      const existingScoped = this.db
+        .prepare('SELECT * FROM events WHERE idempotency_key = ? AND workspace_id = ?')
+        .get(idemKey, wsId) as Record<string, unknown> | undefined;
+      if (existingScoped) {
+        return { event: mapEventRow(existingScoped), deduplicated: true };
+      }
     }
 
     const now = new Date().toISOString();
@@ -1468,6 +1513,8 @@ export class CompanyDatabase implements CompanyStorage {
   appendAudit(entry: Omit<ImmutableAuditRecord, 'id' | 'timestamp'>): ImmutableAuditRecord {
     const id = genId('iaud');
     const timestamp = new Date().toISOString();
+    const safeSummary = redactSecretsForAudit(entry.resultSummary).slice(0, 1000);
+    const safeError = entry.errorMessage ? redactSecretsForAudit(entry.errorMessage).slice(0, 1000) : null;
     this.db
       .prepare(
         `INSERT INTO immutable_audit
@@ -1489,10 +1536,10 @@ export class CompanyDatabase implements CompanyStorage {
         entry.approvalId,
         entry.payloadHash,
         entry.status,
-        entry.resultSummary.slice(0, 1000),
-        entry.errorMessage ? entry.errorMessage.slice(0, 1000) : null,
+        safeSummary,
+        safeError,
       );
-    return { id, timestamp, ...entry };
+    return { id, timestamp, ...entry, resultSummary: safeSummary, errorMessage: safeError };
   }
 
   listAudit(workspaceId = DEFAULT_WORKSPACE_ID, limit = 100): ImmutableAuditRecord[] {
@@ -1937,32 +1984,44 @@ export class CompanyDatabase implements CompanyStorage {
 
   acceptInvitation(params: { inviteToken: string; name: string; password: string }): DbUser {
     const tokenHash = sha256(params.inviteToken.trim());
-    const inv = this.db
-      .prepare('SELECT * FROM invitations WHERE token_hash = ?')
-      .get(tokenHash) as Record<string, unknown> | undefined;
-    if (!inv) {
-      throw new Error('Приглашение не найдено.');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const inv = this.db
+        .prepare('SELECT * FROM invitations WHERE token_hash = ?')
+        .get(tokenHash) as Record<string, unknown> | undefined;
+      if (!inv) {
+        throw new Error('Приглашение не найдено.');
+      }
+      if (inv.used_at) {
+        throw new Error('Приглашение уже использовано.');
+      }
+      if (new Date(String(inv.expires_at)).getTime() < Date.now()) {
+        throw new Error('Срок действия приглашения истёк.');
+      }
+      const now = new Date().toISOString();
+      const claimed = this.db
+        .prepare('UPDATE invitations SET used_at = ? WHERE token_hash = ? AND used_at IS NULL')
+        .run(now, tokenHash);
+      if (Number(claimed.changes ?? 0) !== 1) {
+        throw new Error('Приглашение уже использовано.');
+      }
+      const user = this.createUser({
+        email: String(inv.email),
+        name: params.name,
+        password: params.password,
+        role: String(inv.role) as UserRole,
+        workspaceId: String(inv.workspace_id),
+      });
+      this.db.exec('COMMIT');
+      return user;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback error
+      }
+      throw err;
     }
-    if (inv.used_at) {
-      throw new Error('Приглашение уже использовано.');
-    }
-    if (new Date(String(inv.expires_at)).getTime() < Date.now()) {
-      throw new Error('Срок действия приглашения истёк.');
-    }
-    const now = new Date().toISOString();
-    const claimed = this.db
-      .prepare('UPDATE invitations SET used_at = ? WHERE token_hash = ? AND used_at IS NULL')
-      .run(now, tokenHash);
-    if (Number(claimed.changes ?? 0) !== 1) {
-      throw new Error('Приглашение уже использовано.');
-    }
-    return this.createUser({
-      email: String(inv.email),
-      name: params.name,
-      password: params.password,
-      role: String(inv.role) as UserRole,
-      workspaceId: String(inv.workspace_id),
-    });
   }
 
   getUserBySessionToken(token: string): DbUser | null {
@@ -1990,16 +2049,38 @@ export class CompanyDatabase implements CompanyStorage {
     };
   }
 
-  deleteSession(token: string): void {
+  deleteSession(token: string, workspaceId?: string): void {
+    const tokenHash = sha256(token);
+    const now = new Date().toISOString();
+    if (workspaceId) {
+      this.db
+        .prepare(
+          `UPDATE sessions SET revoked_at = ?
+           WHERE token_hash = ? AND user_id IN (SELECT id FROM users WHERE workspace_id = ?)`,
+        )
+        .run(now, tokenHash, workspaceId);
+      return;
+    }
     this.db
       .prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?')
-      .run(new Date().toISOString(), sha256(token));
+      .run(now, tokenHash);
   }
 
-  revokeUserSessions(userId: string): number {
+  revokeUserSessions(userId: string, workspaceId?: string): number {
+    const now = new Date().toISOString();
+    if (workspaceId) {
+      const res = this.db
+        .prepare(
+          `UPDATE sessions SET revoked_at = ?
+           WHERE user_id = ? AND revoked_at IS NULL
+             AND user_id IN (SELECT id FROM users WHERE id = ? AND workspace_id = ?)`,
+        )
+        .run(now, userId, userId, workspaceId);
+      return Number(res.changes ?? 0);
+    }
     const res = this.db
       .prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
-      .run(new Date().toISOString(), userId);
+      .run(now, userId);
     return Number(res.changes ?? 0);
   }
 

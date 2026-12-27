@@ -1,5 +1,19 @@
 import crypto from 'node:crypto';
 import nodemailer from 'nodemailer';
+import { scrubSensitiveConnectionInfo } from './database/protectedTables.ts';
+
+const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]{4,128}$/;
+const WHATSAPP_PHONE_ID_RE = /^\d{5,30}$/;
+const MAX_WHATSAPP_WEBHOOK_BATCH = 50;
+
+function safeErrorText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : fallback;
+  return scrubSensitiveConnectionInfo(raw).slice(0, 240);
+}
+
+function containsCrlf(value: string): boolean {
+  return /[\r\n\0]/.test(value);
+}
 
 export type ChannelId = 'email' | 'telegram' | 'whatsapp' | 'crm_webhook';
 export type ChannelConnectionState = 'connected' | 'configured' | 'disconnected' | 'error';
@@ -57,7 +71,7 @@ function getWhatsAppConfig() {
     process.env.WHATSAPP_ACCESS_TOKEN?.trim() ||
     '';
   const phoneId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '';
-  if (!token || !phoneId) return null;
+  if (!token || !phoneId || !WHATSAPP_PHONE_ID_RE.test(phoneId)) return null;
   return { token, phoneId };
 }
 
@@ -154,6 +168,8 @@ export function verifyWebhookSignatureRaw(
   channel: ChannelId,
   rawBody: Buffer,
   signatureHeader: string | undefined,
+  timestampHeader?: string | undefined,
+  maxAgeSec = 300,
 ): { valid: boolean; reason?: string } {
   const secret =
     channel === 'crm_webhook'
@@ -169,6 +185,15 @@ export function verifyWebhookSignatureRaw(
   }
   if (!signatureHeader || !signatureHeader.trim()) {
     return { valid: false, reason: 'Отсутствует заголовок подписи webhook.' };
+  }
+
+  // Optional replay-protection window when a webhook sender includes a Unix/ISO timestamp header
+  if (timestampHeader && timestampHeader.trim()) {
+    const rawTs = timestampHeader.trim();
+    const tsMs = /^\d+$/.test(rawTs) ? Number(rawTs) * (rawTs.length <= 10 ? 1000 : 1) : Date.parse(rawTs);
+    if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > maxAgeSec * 1000) {
+      return { valid: false, reason: 'Временная метка webhook устарела или некорректна (replay protection).' };
+    }
   }
 
   if (channel === 'telegram') {
@@ -261,6 +286,7 @@ export function parseWhatsAppWebhook(body: Record<string, unknown>): {
 
       if (Array.isArray(value.messages)) {
         for (const rawMsg of value.messages as Array<Record<string, unknown>>) {
+          if (messages.length >= MAX_WHATSAPP_WEBHOOK_BATCH) break;
           const msgId = typeof rawMsg.id === 'string' ? rawMsg.id : '';
           const from = typeof rawMsg.from === 'string' ? rawMsg.from : '';
           const type = typeof rawMsg.type === 'string' ? rawMsg.type : 'text';
@@ -285,6 +311,7 @@ export function parseWhatsAppWebhook(body: Record<string, unknown>): {
 
       if (Array.isArray(value.statuses)) {
         for (const rawSt of value.statuses as Array<Record<string, unknown>>) {
+          if (statuses.length >= MAX_WHATSAPP_WEBHOOK_BATCH) break;
           const extId = typeof rawSt.id === 'string' ? rawSt.id : '';
           const st = typeof rawSt.status === 'string' ? rawSt.status : '';
           if (!extId || !['sent', 'delivered', 'read', 'failed'].includes(st)) continue;
@@ -294,7 +321,7 @@ export function parseWhatsAppWebhook(body: Record<string, unknown>): {
             channel: 'whatsapp',
             externalMessageId: extId,
             status: st as ParsedDeliveryStatus['status'],
-            error: typeof errMsg === 'string' ? errMsg : undefined,
+            error: typeof errMsg === 'string' ? scrubSensitiveConnectionInfo(errMsg).slice(0, 240) : undefined,
           });
         }
       }
@@ -349,7 +376,7 @@ export async function verifySmtpConnection(): Promise<{ ok: boolean; state: Chan
     cachedSmtpHealth = { state: 'connected', checkedAt: Date.now() };
     return { ok: true, state: 'connected', detail: `SMTP-соединение подтверждено (${smtp.host}:${smtp.port}).` };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Ошибка проверки SMTP.';
+    const msg = safeErrorText(err, 'Ошибка проверки SMTP.');
     cachedSmtpHealth = { state: 'error', checkedAt: Date.now(), error: msg };
     return { ok: false, state: 'error', detail: msg };
   }
@@ -363,6 +390,11 @@ export async function verifyTelegramConnection(
     cachedTelegramHealth = { state: 'disconnected', checkedAt: Date.now() };
     return { ok: false, state: 'disconnected', detail: 'Telegram Bot API не настроен (TELEGRAM_BOT_TOKEN).' };
   }
+  if (!TELEGRAM_TOKEN_RE.test(token)) {
+    const msg = 'Некорректный формат TELEGRAM_BOT_TOKEN.';
+    cachedTelegramHealth = { state: 'error', checkedAt: Date.now(), error: msg };
+    return { ok: false, state: 'error', detail: msg };
+  }
   try {
     const res = await fetchFn(`https://api.telegram.org/bot${token}/getMe`, {
       signal: AbortSignal.timeout(8_000),
@@ -373,7 +405,7 @@ export async function verifyTelegramConnection(
       description?: string;
     };
     if (!res.ok || !json.ok) {
-      const msg = json.description || `Telegram HTTP ${res.status}`;
+      const msg = safeErrorText(json.description, `Telegram HTTP ${res.status}`);
       cachedTelegramHealth = { state: 'error', checkedAt: Date.now(), error: msg };
       return { ok: false, state: 'error', detail: msg };
     }
@@ -381,7 +413,7 @@ export async function verifyTelegramConnection(
     cachedTelegramHealth = { state: 'connected', checkedAt: Date.now(), detail };
     return { ok: true, state: 'connected', detail };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Сбой сети при проверке Telegram API.';
+    const msg = safeErrorText(err, 'Сбой сети при проверке Telegram API.');
     cachedTelegramHealth = { state: 'error', checkedAt: Date.now(), error: msg };
     return { ok: false, state: 'error', detail: msg };
   }
@@ -413,7 +445,7 @@ export async function verifyWhatsAppConnection(
       error?: { message?: string };
     };
     if (!res.ok) {
-      const msg = json.error?.message || `WhatsApp Graph API HTTP ${res.status}`;
+      const msg = safeErrorText(json.error?.message, `WhatsApp Graph API HTTP ${res.status}`);
       cachedWhatsAppHealth = { state: 'error', checkedAt: Date.now(), error: msg };
       return { ok: false, state: 'error', detail: msg };
     }
@@ -421,7 +453,7 @@ export async function verifyWhatsAppConnection(
     cachedWhatsAppHealth = { state: 'connected', checkedAt: Date.now(), detail };
     return { ok: true, state: 'connected', detail };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Сбой сети при проверке WhatsApp API.';
+    const msg = safeErrorText(err, 'Сбой сети при проверке WhatsApp API.');
     cachedWhatsAppHealth = { state: 'error', checkedAt: Date.now(), error: msg };
     return { ok: false, state: 'error', detail: msg };
   }
@@ -476,13 +508,23 @@ export async function sendEmailSmtp(params: {
       note: 'SMTP не настроен на сервере — письмо сохранено только локально в CRM.',
     };
   }
-  if (!params.recipient || !params.recipient.includes('@')) {
+  if (!params.recipient || containsCrlf(params.recipient) || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(params.recipient.trim())) {
     return {
       delivered: false,
       providerConfigured: true,
       deliveryStatus: 'failed',
       error: 'Некорректный email получателя.',
       note: 'Отправка email отклонена: укажите корректный адрес получателя.',
+    };
+  }
+  const safeSubject = (params.subject ?? '').trim();
+  if (containsCrlf(safeSubject)) {
+    return {
+      delivered: false,
+      providerConfigured: true,
+      deliveryStatus: 'failed',
+      error: 'Недопустимые управляющие символы в теме письма.',
+      note: 'Отправка email отклонена из-за попытки инъекции заголовков.',
     };
   }
   try {
@@ -495,8 +537,8 @@ export async function sendEmailSmtp(params: {
     });
     const info = await transporter.sendMail({
       from: smtp.from,
-      to: params.recipient,
-      subject: params.subject?.trim() || 'Сообщение от компании',
+      to: params.recipient.trim(),
+      subject: safeSubject || 'Сообщение от компании',
       text: params.text,
     });
     cachedSmtpHealth = { state: 'connected', checkedAt: Date.now() };
@@ -508,7 +550,7 @@ export async function sendEmailSmtp(params: {
       note: `Письмо передано SMTP-серверу (${info.messageId}).`,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Ошибка SMTP-отправки.';
+    const msg = safeErrorText(err, 'Ошибка SMTP-отправки.');
     cachedSmtpHealth = { state: 'error', checkedAt: Date.now(), error: msg };
     return {
       delivered: false,
@@ -543,6 +585,15 @@ export async function sendExternalMessage(
         note: 'Канал Telegram Bot API не подключён — отправка не выполнялась.',
       };
     }
+    if (!TELEGRAM_TOKEN_RE.test(token)) {
+      return {
+        delivered: false,
+        providerConfigured: true,
+        deliveryStatus: 'failed',
+        error: 'Некорректный формат TELEGRAM_BOT_TOKEN.',
+        note: 'Отправка в Telegram отклонена из-за неверного формата токена.',
+      };
+    }
     try {
       const res = await fetchFn(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: 'POST',
@@ -560,7 +611,7 @@ export async function sendExternalMessage(
           delivered: false,
           providerConfigured: true,
           deliveryStatus: 'failed',
-          error: json.description || `Telegram HTTP ${res.status}`,
+          error: safeErrorText(json.description, `Telegram HTTP ${res.status}`),
           note: 'Провайдер Telegram вернул ошибку доставки.',
         };
       }
@@ -576,7 +627,7 @@ export async function sendExternalMessage(
         delivered: false,
         providerConfigured: true,
         deliveryStatus: 'failed',
-        error: err instanceof Error ? err.message : 'Сбой сети при обращении к Telegram API.',
+        error: safeErrorText(err, 'Сбой сети при обращении к Telegram API.'),
         note: 'Доставка в Telegram завершилась ошибкой.',
       };
     }
@@ -616,7 +667,7 @@ export async function sendExternalMessage(
           delivered: false,
           providerConfigured: true,
           deliveryStatus: 'failed',
-          error: json.error?.message || `WhatsApp HTTP ${res.status}`,
+          error: safeErrorText(json.error?.message, `WhatsApp HTTP ${res.status}`),
           note: 'Провайдер WhatsApp вернул ошибку доставки.',
         };
       }
@@ -632,7 +683,7 @@ export async function sendExternalMessage(
         delivered: false,
         providerConfigured: true,
         deliveryStatus: 'failed',
-        error: err instanceof Error ? err.message : 'Сбой сети при обращении к WhatsApp API.',
+        error: safeErrorText(err, 'Сбой сети при обращении к WhatsApp API.'),
         note: 'Доставка в WhatsApp завершилась ошибкой.',
       };
     }

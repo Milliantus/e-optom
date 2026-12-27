@@ -154,6 +154,11 @@ CREATE TRIGGER trg_immutable_audit_no_delete
   BEFORE DELETE ON immutable_audit
   FOR EACH ROW EXECUTE FUNCTION prevent_immutable_audit_mutation();
 
+DROP TRIGGER IF EXISTS trg_immutable_audit_no_truncate ON immutable_audit;
+CREATE TRIGGER trg_immutable_audit_no_truncate
+  BEFORE TRUNCATE ON immutable_audit
+  FOR EACH STATEMENT EXECUTE FUNCTION prevent_immutable_audit_mutation();
+
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   key TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -663,5 +668,6 @@ VALUES (2, 'production_postgres_multitenant_v2'),
        (3, 'p11_tenant_webhooks_quarantine_single_owner_v3'),
        (4, 'p12_postgres_row_level_security_rls_v4'),
        (5, 'p12_3_fail_closed_rls_and_runtime_roles_v5'),
-       (6, 'p12_3_1_strict_system_scope_and_fn_guards_v6')
+       (6, 'p12_3_1_strict_system_scope_and_fn_guards_v6'),
+       (7, 'p12_4_immutable_audit_truncate_guard_v7')
 ON CONFLICT (version) DO NOTHING;
