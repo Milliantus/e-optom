@@ -43,6 +43,10 @@ import {
   inspectStorageEnvironment,
 } from './server/database/postgresConfig.ts';
 import { PostgresCompanyStorage } from './server/database/postgresStorage.ts';
+import {
+  inspectProductionCredentialIssues,
+  scrubSensitiveConnectionInfo,
+} from './server/database/protectedTables.ts';
 import type { CompanyStorage } from './server/database/storage.ts';
 import { runCompanyAiOrchestrator } from './server/orchestrator.ts';
 import { EventWorker, getExecutionEngineStatus, verifyWorkerPushSignature } from './server/worker.ts';
@@ -209,7 +213,7 @@ async function buildAuthenticatedIntegrationHealth(
               ? 'connected'
               : 'error'
             : 'disconnected',
-        details: dbHealth.error || storageEnv.warning || storageEnv.providerLabel,
+        details: scrubSensitiveConnectionInfo(dbHealth.error || storageEnv.warning || storageEnv.providerLabel),
       },
       {
         id: 'execution_queue',
@@ -501,19 +505,59 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
   app.use('/api', createRateLimiter(240, 60_000));
   app.use('/api/ai', createRateLimiter(30, 60_000));
 
-  // ===== PUBLIC ENDPOINTS ONLY (No operational data or secrets) =====
+  // ===== PUBLIC ENDPOINTS ONLY (No operational data, credentials, or sensitive diagnostics) =====
   app.get('/api/health', async (_req: Request, res: Response) => {
     const storageEnv = inspectStorageEnvironment();
     const engine = getExecutionEngineStatus();
     const dbHealth = await db.checkHealth();
-    const dbOk = dbHealth.ok;
-    res.status(dbOk ? 200 : 503).json({
-      ok: dbOk,
-      status: dbOk ? 'healthy' : 'degraded',
+    const credIssues = inspectProductionCredentialIssues();
+
+    const operationalOk = dbHealth.ok;
+    const isPostgres = db.providerName === 'postgres';
+    const roleSec = dbHealth.rlsSecurity;
+
+    const rlsFullyVerified = Boolean(
+      roleSec &&
+        roleSec.verified &&
+        roleSec.enforced &&
+        !roleSec.isSuperuser &&
+        !roleSec.hasBypassRls &&
+        !roleSec.ownsProtectedTables &&
+        !roleSec.inheritsPrivilegedRole &&
+        roleSec.unprotectedTables.length === 0,
+    );
+
+    const securityIssues = Array.from(
+      new Set([
+        ...(roleSec?.issueCodes ?? []),
+        ...credIssues,
+        ...(isPostgres && !roleSec ? ['RLS_STATUS_UNAVAILABLE'] : []),
+      ]),
+    );
+
+    const securityReady = isPostgres
+      ? rlsFullyVerified && securityIssues.length === 0
+      : !IS_PROD && credIssues.length === 0;
+
+    const overallOk = operationalOk && (!IS_PROD || securityReady) && credIssues.length === 0 && (!isPostgres || securityIssues.length === 0);
+
+    res.status(overallOk ? 200 : 503).json({
+      ok: overallOk,
+      status: overallOk ? 'healthy' : !operationalOk ? 'degraded' : 'security_blocked',
+      operational: {
+        ok: operationalOk,
+        status: operationalOk ? 'healthy' : 'degraded',
+      },
+      security: {
+        ready: securityReady,
+        rlsEnforced: isPostgres ? rlsFullyVerified : null,
+        roleVerified: roleSec ? roleSec.verified : false,
+        checkedTablesCount: roleSec ? roleSec.checkedTablesCount : 0,
+        issueCodes: securityIssues,
+      },
       storageMode: storageEnv.mode,
       executionEngineMode: engine.mode,
-      rlsEnforced: dbHealth.rlsSecurity ? dbHealth.rlsSecurity.enforced : null,
-      ...(dbHealth.rlsSecurity?.warning ? { rlsSecurityWarning: dbHealth.rlsSecurity.warning } : {}),
+      rlsEnforced: isPostgres ? rlsFullyVerified : null,
       serverTime: new Date().toISOString(),
     });
   });
@@ -853,10 +897,44 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
     }
     const evt = db.getEventById ? await db.getEventById(eventId, workspaceId) : null;
     if (!evt) {
-      res.status(404).json({ error: `Событие "${eventId}" не найдено в указанной рабочей области.` });
+      if (await db.workspaceExists(workspaceId)) {
+        await db.appendAudit({
+          workspaceId,
+          actorType: 'worker',
+          actorId: 'worker-push',
+          initiatingEvent: 'worker_push',
+          targetModule: 'security',
+          targetEntityId: null,
+          operation: 'worker_push_lookup',
+          permissionLevel: 'system',
+          permissionDecision: 'denied_missing_or_cross_tenant_event',
+          approvalId: null,
+          payloadHash: canonicalHash({ eventId, workspaceId }),
+          status: 'denied',
+          resultSummary: 'Запрос worker push отклонён: событие не найдено в указанной рабочей области.',
+          errorMessage: null,
+        });
+      }
+      res.status(404).json({ error: 'Событие не найдено в указанной рабочей области.' });
       return;
     }
     if (evt.workspaceId !== workspaceId) {
+      await db.appendAudit({
+        workspaceId,
+        actorType: 'worker',
+        actorId: 'worker-push',
+        initiatingEvent: 'worker_push',
+        targetModule: 'security',
+        targetEntityId: null,
+        operation: 'worker_push_tenant_check',
+        permissionLevel: 'system',
+        permissionDecision: 'denied_tenant_mismatch',
+        approvalId: null,
+        payloadHash: canonicalHash({ eventId, workspaceId }),
+        status: 'denied',
+        resultSummary: 'Запрос worker push отклонён: несоответствие tenant-контекста.',
+        errorMessage: null,
+      });
       res.status(403).json({ error: 'Конфликт tenant-контекста события.', code: 'TENANT_MISMATCH' });
       return;
     }
@@ -1896,6 +1974,14 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
 async function startServer() {
   // P1: Fail closed in NODE_ENV=production if PostgreSQL is not configured (NO SQLite fallback!)
   assertProductionStorageConfigured();
+  if (IS_PROD) {
+    const credIssues = inspectProductionCredentialIssues();
+    if (credIssues.length > 0) {
+      throw new Error(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Unsafe production database credentials (${credIssues.join(', ')}).`,
+      );
+    }
+  }
 
   const storageEnv = inspectStorageEnvironment();
   const engine = getExecutionEngineStatus();

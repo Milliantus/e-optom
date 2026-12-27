@@ -20,6 +20,7 @@ import {
   type PgPoolLike,
   type PgQueryResult,
 } from './database/postgresStorage.ts';
+import { ALL_PROTECTED_TABLES } from './database/protectedTables.ts';
 import {
   TABLES_IN_ORDER,
   migrateSqliteToPostgres,
@@ -129,6 +130,9 @@ class RelationalMockPostgresPool implements PgPoolLike {
       this.activeSystemScope = typeof params[0] === 'string' && params[0].trim() ? params[0] : null;
       return { rows: [{ set_config: this.activeSystemScope } as unknown as R], rowCount: 1 };
     }
+    if (norm.includes('FROM pg_roles') && norm.includes('pg_has_role')) {
+      return { rows: [], rowCount: 0 };
+    }
     if (norm.includes('FROM pg_roles')) {
       return {
         rows: [
@@ -136,10 +140,22 @@ class RelationalMockPostgresPool implements PgPoolLike {
             current_user: 'bos_app_runtime',
             rolsuper: false,
             rolbypassrls: false,
-            owned_tables_count: '0',
           } as unknown as R,
         ],
         rowCount: 1,
+      };
+    }
+    if (norm.includes('FROM pg_tables') && norm.includes('tableowner = current_user')) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (norm.includes('FROM pg_class') && norm.includes('relforcerowsecurity')) {
+      return {
+        rows: ALL_PROTECTED_TABLES.map((tbl) => ({
+          relname: tbl,
+          relrowsecurity: true,
+          relforcerowsecurity: true,
+        })) as unknown as R[],
+        rowCount: ALL_PROTECTED_TABLES.length,
       };
     }
     if (norm.startsWith('SELECT 1')) {
@@ -706,7 +722,13 @@ test('P1.2: PostgresCompanyStorage implements async CRUD, optimistic 409 lock, m
 
       // Second owner fails atomically
       await assert.rejects(
-        () => pgStorage.claimFirstOwner({ email: 'second@pg.ru', name: 'Two', password: 'StrongPgPassword2!' }),
+        () =>
+          pgStorage.claimFirstOwner({
+            email: 'second@pg.ru',
+            name: 'Two',
+            password: 'StrongPgPassword2!',
+            workspaceId: DEFAULT_WORKSPACE_ID,
+          }),
         (err: unknown) => err instanceof OwnerExistsError,
       );
 

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { GoogleGenAI } from '@google/genai';
-import { DEFAULT_WORKSPACE_ID, type PersistentEventRecord, type WorkflowStepLog } from './db.ts';
+import type { PersistentEventRecord, WorkflowStepLog } from './db.ts';
 import type { CompanyStorage } from './database/storage.ts';
 import { agentToolRegistry } from './agentTools.ts';
 import { analyzeEventWithAi } from './aiEventAnalyzer.ts';

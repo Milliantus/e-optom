@@ -41,6 +41,11 @@ import {
   type WorkspaceSnapshot,
 } from '../db.ts';
 import type { PostgresPoolConfig } from './postgresConfig.ts';
+import {
+  ALL_PROTECTED_TABLES,
+  inspectProductionCredentialIssues,
+  scrubSensitiveConnectionInfo,
+} from './protectedTables.ts';
 import type {
   BackupMetadata,
   CompanyStorage,
@@ -156,71 +161,191 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   /**
-   * Inspects PostgreSQL pg_roles & pg_tables to verify the active runtime DB role
-   * does NOT have SUPERUSER or BYPASSRLS privileges and does NOT own protected tenant tables.
+   * Inspects PostgreSQL pg_roles, pg_tables, pg_auth_members, and pg_class to verify
+   * the active runtime DB role:
+   *   1. is NOT SUPERUSER and does NOT have BYPASSRLS
+   *   2. does NOT own ANY of the 16 protected tenant & system tables
+   *   3. does NOT inherit privileges from any superuser/bypassrls/table-owner role
+   *   4. sees ALL 16 protected tables with BOTH ENABLE and FORCE ROW LEVEL SECURITY
+   *
+   * Strictly fail-closed: any missing catalog row or query error returns verified=false, enforced=false.
    */
   async verifyRuntimeRoleSecurity(): Promise<RuntimeRoleSecurityReport> {
-    const res = await this.pool.query<{
-      current_user?: string;
-      rolsuper?: boolean;
-      rolbypassrls?: boolean;
-      owned_tables_count?: string | number;
-    }>(
-      `SELECT
-         current_user AS current_user,
-         r.rolsuper AS rolsuper,
-         r.rolbypassrls AS rolbypassrls,
-         (
-           SELECT COUNT(*)::text
-           FROM pg_tables
-           WHERE schemaname = 'public'
-             AND tableowner = current_user
-             AND tablename IN ('workspaces', 'backups', 'events', 'users', 'approvals', 'immutable_audit')
-         ) AS owned_tables_count
-       FROM pg_roles r
-       WHERE r.rolname = current_user`,
-    );
+    const protectedList = [...ALL_PROTECTED_TABLES];
+    const failClosed = (code: string, warning: string): RuntimeRoleSecurityReport => ({
+      roleName: 'unknown',
+      verified: false,
+      isSuperuser: false,
+      hasBypassRls: false,
+      ownsProtectedTables: false,
+      ownedProtectedTables: [],
+      checkedTablesCount: protectedList.length,
+      inheritsPrivilegedRole: false,
+      privilegedMemberships: [],
+      unprotectedTables: [],
+      issueCodes: [code],
+      enforced: false,
+      warning,
+    });
 
-    const row = res.rows[0];
-    if (!row) {
+    try {
+      const roleRes = await this.pool.query<{
+        current_user?: string;
+        rolsuper?: boolean;
+        rolbypassrls?: boolean;
+        owned_tables_count?: string | number;
+      }>(
+        `SELECT
+           current_user AS current_user,
+           r.rolsuper AS rolsuper,
+           r.rolbypassrls AS rolbypassrls
+         FROM pg_roles r
+         WHERE r.rolname = current_user`,
+      );
+
+      const row = roleRes.rows[0];
+      if (!row || !row.current_user) {
+        return failClosed(
+          'ROLE_VERIFICATION_FAILED',
+          'Unable to verify PostgreSQL runtime role privileges via pg_roles.',
+        );
+      }
+
+      const roleName = String(row.current_user);
+      const isSuperuser = Boolean(row.rolsuper);
+      const hasBypassRls = Boolean(row.rolbypassrls);
+
+      const ownedRes = await this.pool.query<{ tablename: string }>(
+        `SELECT tablename
+         FROM pg_tables
+         WHERE schemaname = 'public'
+           AND tableowner = current_user
+           AND tablename = ANY($1::text[])
+         ORDER BY tablename ASC`,
+        [protectedList],
+      );
+      const ownedProtectedTables = ownedRes.rows.map((r) => String(r.tablename));
+      const ownsProtectedTables = ownedProtectedTables.length > 0;
+
+      const memberRes = await this.pool.query<{ rolname: string }>(
+        `SELECT DISTINCT r.rolname
+         FROM pg_roles r
+         WHERE r.rolname <> current_user
+           AND pg_has_role(current_user, r.oid, 'MEMBER')
+           AND (
+             r.rolsuper = TRUE
+             OR r.rolbypassrls = TRUE
+             OR EXISTS (
+               SELECT 1 FROM pg_tables t
+               WHERE t.schemaname = 'public'
+                 AND t.tableowner = r.rolname
+                 AND t.tablename = ANY($1::text[])
+             )
+           )
+         ORDER BY r.rolname ASC`,
+        [protectedList],
+      );
+      const privilegedMemberships = memberRes.rows.map((r) => String(r.rolname));
+      const inheritsPrivilegedRole = privilegedMemberships.length > 0;
+
+      const rlsRes = await this.pool.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname = ANY($1::text[])
+         ORDER BY c.relname ASC`,
+        [protectedList],
+      );
+
+      const rlsMap = new Map(
+        rlsRes.rows.map((r) => [
+          String(r.relname),
+          Boolean(r.relrowsecurity) && Boolean(r.relforcerowsecurity),
+        ]),
+      );
+      const unprotectedTables = protectedList.filter((tbl) => rlsMap.get(tbl) !== true);
+
+      const issueCodes: string[] = [];
+      const warnings: string[] = [];
+
+      if (isSuperuser) {
+        issueCodes.push('ROLE_IS_SUPERUSER');
+        warnings.push(`Role "${roleName}" has SUPERUSER (bypasses PostgreSQL RLS).`);
+      }
+      if (hasBypassRls) {
+        issueCodes.push('ROLE_HAS_BYPASSRLS');
+        warnings.push(`Role "${roleName}" has BYPASSRLS (bypasses PostgreSQL RLS).`);
+      }
+      if (ownsProtectedTables) {
+        issueCodes.push('ROLE_OWNS_PROTECTED_TABLES');
+        warnings.push(
+          `Role "${roleName}" owns protected table(s): ${ownedProtectedTables.join(', ')}. Use separate migration and runtime roles.`,
+        );
+      }
+      if (inheritsPrivilegedRole) {
+        issueCodes.push('ROLE_INHERITS_PRIVILEGED_ROLE');
+        warnings.push(
+          `Role "${roleName}" inherits membership from privileged/owner role(s): ${privilegedMemberships.join(', ')}.`,
+        );
+      }
+      if (unprotectedTables.length > 0) {
+        issueCodes.push('PROTECTED_TABLES_MISSING_FORCE_RLS');
+        warnings.push(
+          `Protected table(s) missing ENABLE+FORCE ROW LEVEL SECURITY: ${unprotectedTables.join(', ')}.`,
+        );
+      }
+
+      const verified = true;
+      const enforced = issueCodes.length === 0;
+
       return {
-        roleName: 'unknown',
-        isSuperuser: false,
-        hasBypassRls: false,
-        ownsProtectedTables: false,
-        enforced: false,
-        warning: 'Unable to verify PostgreSQL runtime role privileges via pg_roles.',
+        roleName,
+        verified,
+        isSuperuser,
+        hasBypassRls,
+        ownsProtectedTables,
+        ownedProtectedTables,
+        checkedTablesCount: protectedList.length,
+        inheritsPrivilegedRole,
+        privilegedMemberships,
+        unprotectedTables,
+        issueCodes,
+        enforced,
+        ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
       };
-    }
-
-    const roleName = String(row.current_user ?? 'unknown');
-    const isSuperuser = Boolean(row.rolsuper);
-    const hasBypassRls = Boolean(row.rolbypassrls);
-    const ownsProtectedTables = Number(row.owned_tables_count ?? 0) > 0;
-    const enforced = !isSuperuser && !hasBypassRls;
-
-    const warnings: string[] = [];
-    if (isSuperuser) warnings.push(`Role "${roleName}" has SUPERUSER (bypasses PostgreSQL RLS).`);
-    if (hasBypassRls) warnings.push(`Role "${roleName}" has BYPASSRLS (bypasses PostgreSQL RLS).`);
-    if (ownsProtectedTables) {
-      warnings.push(
-        `Role "${roleName}" owns protected tenant tables; use a separate least-privilege runtime role (bos_app_runtime) in production.`,
+    } catch (err) {
+      return failClosed(
+        'ROLE_VERIFICATION_QUERY_ERROR',
+        scrubSensitiveConnectionInfo(
+          err instanceof Error
+            ? `Failed to verify PostgreSQL runtime role security: ${err.message}`
+            : 'Failed to verify PostgreSQL runtime role security.',
+        ),
       );
     }
-
-    return {
-      roleName,
-      isSuperuser,
-      hasBypassRls,
-      ownsProtectedTables,
-      enforced,
-      ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
-    };
   }
 
   private assertProductionRoleSafety(roleSec: RuntimeRoleSecurityReport): void {
     const isProd = process.env.NODE_ENV === 'production';
     if (!isProd) return;
+
+    const credIssues = inspectProductionCredentialIssues(process.env);
+    if (credIssues.length > 0) {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Unsafe production database configuration (${credIssues.join(', ')}).`,
+      );
+    }
+
+    if (!roleSec.verified) {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Unable to verify PostgreSQL runtime role and table ownership security (${roleSec.issueCodes.join(', ') || 'UNVERIFIED'}).`,
+      );
+    }
 
     if (roleSec.isSuperuser || roleSec.hasBypassRls) {
       throw new RlsBypassMisconfigurationError(
@@ -233,9 +358,21 @@ export class PostgresCompanyStorage implements CompanyStorage {
       );
     }
 
-    if (roleSec.ownsProtectedTables && process.env.ALLOW_SCHEMA_OWNER_RUNTIME_ROLE !== 'true') {
+    if (roleSec.ownsProtectedTables) {
       throw new RlsBypassMisconfigurationError(
-        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Production runtime PostgreSQL role "${roleSec.roleName}" owns protected tenant tables. Use separate migration and runtime roles (bos_app_runtime).`,
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Production runtime PostgreSQL role "${roleSec.roleName}" owns protected table(s): ${roleSec.ownedProtectedTables.join(', ')}. Use separate migration and runtime roles.`,
+      );
+    }
+
+    if (roleSec.inheritsPrivilegedRole) {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Production runtime PostgreSQL role "${roleSec.roleName}" inherits privileged role(s): ${roleSec.privilegedMemberships.join(', ')}.`,
+      );
+    }
+
+    if (roleSec.unprotectedTables.length > 0) {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Protected table(s) missing ENABLE+FORCE ROW LEVEL SECURITY: ${roleSec.unprotectedTables.join(', ')}.`,
       );
     }
   }
@@ -300,11 +437,12 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   /**
-   * Executes a database transaction with explicit system scope (e.g. 'webhook_quarantine')
-   * for non-tenant system tables protected by strict system-scope RLS.
+   * Executes a database transaction with explicit system scope
+   * ('webhook_quarantine' | 'schema_migrations') for non-tenant system tables
+   * protected by strict system-scope RLS.
    */
   async withSystemTx<T>(
-    scope: 'webhook_quarantine',
+    scope: 'webhook_quarantine' | 'schema_migrations',
     fn: (client: PgClientLike) => Promise<T>,
   ): Promise<T> {
     const client = await this.pool.connect();
@@ -326,15 +464,43 @@ export class PostgresCompanyStorage implements CompanyStorage {
     }
   }
 
+  async listSchemaMigrations(): Promise<Array<{ version: number; name: string; appliedAt: string }>> {
+    return this.withSystemTx('schema_migrations', async (client) => {
+      const res = await client.query<{ version: number; name: string; applied_at: string }>(
+        'SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC',
+      );
+      return res.rows.map((r) => ({
+        version: Number(r.version),
+        name: String(r.name),
+        appliedAt: new Date(String(r.applied_at)).toISOString(),
+      }));
+    });
+  }
+
   async checkHealth(): Promise<StorageHealthReport> {
     try {
       await this.pool.query('SELECT 1 AS ok');
       const roleSec = await this.verifyRuntimeRoleSecurity();
       const isProd = process.env.NODE_ENV === 'production';
-      const roleBlockedInProd =
-        isProd &&
-        (!roleSec.enforced ||
-          (roleSec.ownsProtectedTables && process.env.ALLOW_SCHEMA_OWNER_RUNTIME_ROLE !== 'true'));
+      const credIssues = inspectProductionCredentialIssues(process.env);
+      const roleBlockedInProd = isProd && (!roleSec.verified || !roleSec.enforced || credIssues.length > 0);
+
+      if (roleBlockedInProd) {
+        const mergedCodes = Array.from(new Set([...roleSec.issueCodes, ...credIssues]));
+        return {
+          ok: false,
+          provider: 'Cloud SQL PostgreSQL (pg)',
+          path: this.displayTarget,
+          version: 0,
+          backupsCount: 0,
+          rlsSecurity: {
+            ...roleSec,
+            issueCodes: mergedCodes,
+            enforced: false,
+          },
+          error: `CRITICAL_RLS_BYPASS_MISCONFIGURATION: ${mergedCodes.join(', ') || 'Runtime role failed security verification.'}`,
+        };
+      }
 
       const { version, backupsCount } = await this.withTenantTx(DEFAULT_WORKSPACE_ID, async (client) => {
         const ws = await client.query<{ version: number }>(
@@ -351,18 +517,6 @@ export class PostgresCompanyStorage implements CompanyStorage {
         };
       });
 
-      if (roleBlockedInProd) {
-        return {
-          ok: false,
-          provider: 'Cloud SQL PostgreSQL (pg)',
-          path: this.displayTarget,
-          version,
-          backupsCount,
-          rlsSecurity: roleSec,
-          error: `CRITICAL_RLS_BYPASS_MISCONFIGURATION: ${roleSec.warning ?? 'Runtime role bypasses RLS.'}`,
-        };
-      }
-
       return {
         ok: true,
         provider: 'Cloud SQL PostgreSQL (pg)',
@@ -378,7 +532,9 @@ export class PostgresCompanyStorage implements CompanyStorage {
         path: this.displayTarget,
         version: 0,
         backupsCount: 0,
-        error: err instanceof Error ? err.message : 'PostgreSQL connection failed',
+        error: scrubSensitiveConnectionInfo(
+          err instanceof Error ? err.message : 'PostgreSQL connection failed',
+        ),
       };
     }
   }
@@ -454,7 +610,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async getWorkspace(workspaceId = DEFAULT_WORKSPACE_ID): Promise<WorkspaceSnapshot> {
+  async getWorkspace(workspaceId?: string): Promise<WorkspaceSnapshot> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query<{
@@ -490,7 +646,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async saveWorkspace(
     state: WorkspaceState,
     expectedVersion?: number,
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId?: string,
   ): Promise<WorkspaceSnapshot> {
     if (!validateWorkspaceState(state)) {
       throw new Error('Некорректная структура WorkspaceState.');
@@ -541,7 +697,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async createBackup(reason: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<BackupMetadata> {
+  async createBackup(reason: string, workspaceId?: string): Promise<BackupMetadata> {
     const wsId = assertValidWorkspaceId(workspaceId);
     const snap = await this.getWorkspace(wsId);
     const id = genId('bkp');
@@ -555,7 +711,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     return { id, workspaceId: wsId, version: snap.version, reason, createdAt: now };
   }
 
-  async listBackups(workspaceId = DEFAULT_WORKSPACE_ID, limit = 20): Promise<BackupMetadata[]> {
+  async listBackups(workspaceId?: string, limit = 20): Promise<BackupMetadata[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -575,7 +731,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async importWorkspaceWithBackup(
     incomingState: WorkspaceState,
     actorId: string,
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId?: string,
   ): Promise<WorkspaceSnapshot> {
     if (!validateWorkspaceState(incomingState)) {
       throw new Error('Отклонено: импортируемый файл не прошёл валидацию схемы WorkspaceState.');
@@ -603,7 +759,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     return saved;
   }
 
-  async resetWorkspaceWithBackup(actorId: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<WorkspaceSnapshot> {
+  async resetWorkspaceWithBackup(actorId: string, workspaceId?: string): Promise<WorkspaceSnapshot> {
     const wsId = assertValidWorkspaceId(workspaceId);
     const backup = await this.createBackup(`Перед сбросом данных (${actorId})`, wsId);
     const current = await this.getWorkspace(wsId);
@@ -637,7 +793,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     query?: string;
     limit?: number;
   }): Promise<CompanyMemoryRecord[]> {
-    const wsId = assertValidWorkspaceId(params.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(params.workspaceId);
     const clauses: string[] = ['workspace_id = $1'];
     const args: unknown[] = [wsId];
     if (params.kind) {
@@ -664,7 +820,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
 
   async retrieveRelevantMemory(
     queryText: string,
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId?: string,
     limit = 6,
   ): Promise<CompanyMemoryRecord[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
@@ -702,7 +858,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }): Promise<CompanyMemoryRecord> {
     const id = genId('mem');
     const now = new Date().toISOString();
-    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     await this.withTenantTx(wsId, async (client) => {
       await client.query(
         `INSERT INTO company_memory (id, workspace_id, kind, category, title, content, verification, source, module_id, entity_id, created_at, updated_at)
@@ -742,7 +898,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async updateMemory(
     id: string,
     patch: Partial<Pick<CompanyMemoryRecord, 'title' | 'content' | 'category' | 'verification'>>,
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId?: string,
   ): Promise<CompanyMemoryRecord | null> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
@@ -767,7 +923,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async deleteMemory(id: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<boolean> {
+  async deleteMemory(id: string, workspaceId?: string): Promise<boolean> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query(
@@ -793,7 +949,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     payload?: Record<string, unknown>;
     maxAttempts?: number;
   }): Promise<{ event: PersistentEventRecord; deduplicated: boolean }> {
-    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     const idemKey =
       input.idempotencyKey ||
       `${wsId}:${input.type}:${input.entityId ?? 'none'}:${sha256(input.title).slice(0, 12)}:${Math.floor(Date.now() / 60_000)}`;
@@ -958,7 +1114,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async listEvents(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50): Promise<PersistentEventRecord[]> {
+  async listEvents(workspaceId?: string, limit = 50): Promise<PersistentEventRecord[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -981,7 +1137,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async getQueueStats(workspaceId = DEFAULT_WORKSPACE_ID): Promise<{
+  async getQueueStats(workspaceId?: string): Promise<{
     pending: number;
     processing: number;
     completed: number;
@@ -1037,7 +1193,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     return { id, ...run, workspaceId: wsId };
   }
 
-  async listWorkflowRuns(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50): Promise<WorkflowRunRecord[]> {
+  async listWorkflowRuns(workspaceId?: string, limit = 50): Promise<WorkflowRunRecord[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -1075,7 +1231,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     payload: Record<string, unknown>;
     ttlHours?: number;
   }): Promise<ServerApprovalRecord> {
-    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     const id = genId('apr');
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + (input.ttlHours ?? 24) * 60 * 60 * 1000).toISOString();
@@ -1144,7 +1300,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     });
   }
 
-  async listApprovals(workspaceId = DEFAULT_WORKSPACE_ID, status?: string): Promise<ServerApprovalRecord[]> {
+  async listApprovals(workspaceId?: string, status?: string): Promise<ServerApprovalRecord[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = status
@@ -1295,7 +1451,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     return { id, timestamp, ...entry, workspaceId: wsId };
   }
 
-  async listAudit(workspaceId = DEFAULT_WORKSPACE_ID, limit = 100): Promise<ImmutableAuditRecord[]> {
+  async listAudit(workspaceId?: string, limit = 100): Promise<ImmutableAuditRecord[]> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -1349,7 +1505,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async registerWebhookMessage(
     externalMessageId: string,
     channel: string,
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId?: string,
   ): Promise<boolean> {
     const wsId = assertValidWorkspaceId(workspaceId);
     return this.withTenantTx(wsId, async (client) => {
@@ -1460,14 +1616,15 @@ export class PostgresCompanyStorage implements CompanyStorage {
     | { resolved: true; workspaceId: string; clientId: string | null; matchedBinding: boolean }
     | { resolved: false; reason: 'unknown_workspace' | 'unbound_external_sender' | 'ambiguous_multi_tenant_sender' | 'client_mismatch' }
   > {
-    if (params.explicitWorkspaceId) {
-      if (!(await this.workspaceExists(params.explicitWorkspaceId))) {
+    if (params.explicitWorkspaceId !== undefined) {
+      const explicitWs = assertValidWorkspaceId(params.explicitWorkspaceId);
+      if (!(await this.workspaceExists(explicitWs))) {
         return { resolved: false, reason: 'unknown_workspace' };
       }
       const binding = await this.findClientByChannelExternalId(
         params.channel,
         params.senderExternalId,
-        params.explicitWorkspaceId,
+        explicitWs,
       );
       if (binding) {
         if (params.payloadClientId && params.payloadClientId !== binding.clientId) {
@@ -1481,12 +1638,12 @@ export class PostgresCompanyStorage implements CompanyStorage {
         };
       }
       if (params.payloadClientId) {
-        const snap = await this.getWorkspace(params.explicitWorkspaceId);
+        const snap = await this.getWorkspace(explicitWs);
         const owns = snap.state.clients.some((c) => c.id === params.payloadClientId);
         if (!owns) return { resolved: false, reason: 'client_mismatch' };
         return {
           resolved: true,
-          workspaceId: params.explicitWorkspaceId,
+          workspaceId: explicitWs,
           clientId: params.payloadClientId,
           matchedBinding: false,
         };
@@ -1628,7 +1785,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     workspaceId?: string;
     companyName?: string;
   }): Promise<{ user: DbUser; token: string }> {
-    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     const email = input.email.trim().toLowerCase();
     const cleanName = input.name.trim().slice(0, 120);
     const id = genId('usr');
@@ -1698,7 +1855,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const email = input.email.trim().toLowerCase();
     const id = genId('usr');
     const now = new Date().toISOString();
-    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     await this.withTenantTx(wsId, async (client) => {
       await client.query(
         'INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
@@ -1881,7 +2038,10 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const wsId = String(row.workspace_id);
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
       await this.withTenantTx(wsId, async (client) => {
-        await client.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+        await client.query(
+          'DELETE FROM sessions WHERE token_hash = $1 AND user_id IN (SELECT id FROM users WHERE workspace_id = $2)',
+          [tokenHash, wsId],
+        );
       });
       return null;
     }
@@ -1901,10 +2061,10 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveSessionWorkspace(tokenHash);
     if (!wsId) return;
     await this.withTenantTx(wsId, async (client) => {
-      await client.query('UPDATE sessions SET revoked_at = $1 WHERE token_hash = $2', [
-        new Date().toISOString(),
-        tokenHash,
-      ]);
+      await client.query(
+        'UPDATE sessions SET revoked_at = $1 WHERE token_hash = $2 AND user_id IN (SELECT id FROM users WHERE workspace_id = $3)',
+        [new Date().toISOString(), tokenHash, wsId],
+      );
     });
   }
 
@@ -1913,14 +2073,14 @@ export class PostgresCompanyStorage implements CompanyStorage {
     if (!wsId) return 0;
     return this.withTenantTx(wsId, async (client) => {
       const res = await client.query(
-        'UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL',
-        [new Date().toISOString(), userId],
+        'UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE workspace_id = $3)',
+        [new Date().toISOString(), userId, wsId],
       );
       return Number(res.rowCount ?? 0);
     });
   }
 
-  async checkPolicy(level: PermissionLevel, workspaceId = DEFAULT_WORKSPACE_ID): Promise<PermissionDecision> {
+  async checkPolicy(level: PermissionLevel, workspaceId?: string): Promise<PermissionDecision> {
     const ws = await this.getWorkspace(workspaceId);
     const policy: PermissionPolicy = ws.state.ai.permissions;
     if (level === 'sensitive' && policy.sensitive === 'auto') {

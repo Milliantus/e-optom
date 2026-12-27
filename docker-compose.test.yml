@@ -17,7 +17,9 @@ services:
       timeout: 5s
       retries: 15
     volumes:
-      # 01 provisions least-privilege non-superuser role `bos_app_runtime` (NOSUPERUSER NOBYPASSRLS)
+      # 01 provisions least-privilege role `bos_app_runtime` (NOLOGIN, NOSUPERUSER, NOBYPASSRLS, zero passwords)
       - ./server/database/postgresRoles.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
-      # 02 creates all tables, fail-closed RLS policies, SECURITY DEFINER lookups, and grants to bos_app_runtime
-      - ./server/database/postgresSchema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro
+      # 02 sets disposable test credentials ONLY on *_test databases
+      - ./server/database/postgresRoles.test.sql:/docker-entrypoint-initdb.d/02-roles-test.sql:ro
+      # 03 creates all 16 tables, fail-closed RLS policies, guarded SECURITY DEFINER lookups, and minimal grants
+      - ./server/database/postgresSchema.sql:/docker-entrypoint-initdb.d/03-schema.sql:ro

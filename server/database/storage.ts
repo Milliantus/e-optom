@@ -27,9 +27,16 @@ export type MaybePromise<T> = T | Promise<T>;
 
 export interface RuntimeRoleSecurityReport {
   roleName: string;
+  verified: boolean;
   isSuperuser: boolean;
   hasBypassRls: boolean;
   ownsProtectedTables: boolean;
+  ownedProtectedTables: string[];
+  checkedTablesCount: number;
+  inheritsPrivilegedRole: boolean;
+  privilegedMemberships: string[];
+  unprotectedTables: string[];
+  issueCodes: string[];
   enforced: boolean;
   warning?: string;
 }

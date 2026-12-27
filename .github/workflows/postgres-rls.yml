@@ -27,33 +27,119 @@ jobs:
           --health-retries 12
 
     steps:
-      - name: Checkout repository
+      # 1. Checkout actual commit
+      - name: 1. Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      # 2. Setup compatible Node.js 22 (matches engines.node >=22.5.0 for node:sqlite)
+      - name: 2. Set up Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
-          fi
+      # 3. Strict reproducible install via npm ci
+      - name: 3. Install dependencies (npm ci)
+        run: npm ci
 
-      - name: Typecheck & Production Build
-        run: |
-          npm run lint
-          npm run build
+      # 4. Typecheck
+      - name: 4. Typecheck (npm run lint)
+        run: npm run lint
 
-      - name: Run Full Backend & Security Test Suite
+      # 5. Production build
+      - name: 5. Production Build (npm run build)
+        run: npm run build
+
+      # 6. Full unit, static security, mock & API integration test suite
+      - name: 6. Run Full Test Suite (npm test)
         run: npm test
 
-      - name: Run Real PostgreSQL 15+ Fail-Closed RLS Suite as Non-Superuser bos_app_runtime
+      # 7. Verify PostgreSQL 15+ service readiness & version
+      - name: 7. Verify PostgreSQL 15+ instance
+        env:
+          PGPASSWORD: migrator_test_password
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+          psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 -c "SELECT version();"
+          PG_MAJOR=$(psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -tAc "SHOW server_version_num;" | cut -c1-2)
+          echo "Detected PostgreSQL major version: $PG_MAJOR"
+          test "$PG_MAJOR" -ge 15
+
+      # 8. Verify migration/owner role
+      - name: 8. Verify migration/owner role (bos_migrator)
+        env:
+          PGPASSWORD: migrator_test_password
+        run: |
+          psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 -c "
+            SELECT current_user, current_database(), rolsuper, rolbypassrls
+            FROM pg_roles WHERE rolname = current_user;
+          "
+
+      # 9. Bootstrap least-privilege runtime role bos_app_runtime + guarded *_test credentials
+      - name: 9. Bootstrap bos_app_runtime role (password-free prod SQL + guarded *_test creds)
+        env:
+          PGPASSWORD: migrator_test_password
+        run: |
+          psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 -f server/database/postgresRoles.sql
+          psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 -f server/database/postgresRoles.test.sql
+
+      # 10. Apply schema, RLS policies, guarded SECURITY DEFINER functions & minimal grants as owner
+      - name: 10. Apply PostgreSQL schema & RLS policies
+        env:
+          PGPASSWORD: migrator_test_password
+        run: |
+          psql "postgres://bos_migrator@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 -f server/database/postgresSchema.sql
+
+      # 11. Verify runtime-role attributes, zero table ownership & zero privileged inheritance
+      - name: 11. Audit bos_app_runtime connection & privileges
+        env:
+          PGPASSWORD: bos_runtime_test_password
+        run: |
+          psql "postgres://bos_app_runtime@127.0.0.1:5432/business_os_test" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            v_super BOOLEAN;
+            v_bypass BOOLEAN;
+            v_owned INT;
+            v_priv_members INT;
+            v_rls_missing INT;
+          BEGIN
+            SELECT rolsuper, rolbypassrls INTO v_super, v_bypass FROM pg_roles WHERE rolname = current_user;
+            IF v_super OR v_bypass THEN
+              RAISE EXCEPTION 'Runtime role must not have SUPERUSER or BYPASSRLS';
+            END IF;
+            SELECT COUNT(*) INTO v_owned FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user;
+            IF v_owned > 0 THEN
+              RAISE EXCEPTION 'Runtime role owns % public table(s)', v_owned;
+            END IF;
+            SELECT COUNT(*) INTO v_priv_members
+            FROM pg_roles r
+            WHERE r.rolname <> current_user
+              AND pg_has_role(current_user, r.oid, 'MEMBER')
+              AND (r.rolsuper OR r.rolbypassrls OR r.rolname IN ('postgres', 'bos_migrator', 'cloudsqlsuperuser'));
+            IF v_priv_members > 0 THEN
+              RAISE EXCEPTION 'Runtime role inherits % privileged role(s)', v_priv_members;
+            END IF;
+            SELECT COUNT(*) INTO v_rls_missing
+            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relkind = 'r'
+              AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity);
+            IF v_rls_missing > 0 THEN
+              RAISE EXCEPTION 'Found % public table(s) without ENABLE+FORCE RLS', v_rls_missing;
+            END IF;
+            RAISE NOTICE 'Runtime role audit passed for % (super=%, bypass=%, owned=%, priv_members=%, rls_missing=%)',
+              current_user, v_super, v_bypass, v_owned, v_priv_members, v_rls_missing;
+          END
+          $$;
+          SQL
+
+      # 12. Real Fail-Closed RLS integration suite strictly as non-superuser bos_app_runtime (NO migration URL!)
+      - name: 12. Run Real PostgreSQL 15+ Fail-Closed RLS Suite (bos_app_runtime only)
         env:
           REQUIRE_LIVE_POSTGRES: 'true'
-          PG_MIGRATION_URL: postgres://bos_migrator:migrator_test_password@127.0.0.1:5432/business_os_test
           DATABASE_URL: postgres://bos_app_runtime:bos_runtime_test_password@127.0.0.1:5432/business_os_test
         run: npx tsx --test server/database/postgresRls.test.ts
+
+      # 13. Final explicit confirmation gate (runs only if every previous step succeeded)
+      - name: 13. Confirm all CI security gates passed
+        run: echo "ALL_P12_3_1_CI_GATES_PASSED (Node $(node -v), PostgreSQL 15+ Fail-Closed RLS as bos_app_runtime)"

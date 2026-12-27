@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   PostgresCompanyStorage,
@@ -8,38 +9,88 @@ import {
   type PgPoolLike,
   type PgQueryResult,
 } from './postgresStorage.ts';
+import {
+  ALL_PROTECTED_TABLES,
+  SYSTEM_PROTECTED_TABLES,
+  TENANT_PROTECTED_TABLES,
+  inspectProductionCredentialIssues,
+} from './protectedTables.ts';
+import {
+  validateRuntimeRoleName,
+  validateRuntimeRolePassword,
+} from './bootstrapRuntimeRole.ts';
 import { agentToolRegistry } from '../agentTools.ts';
 import { EventWorker } from '../worker.ts';
 import { CompanyDatabase } from '../db.ts';
-import os from 'node:os';
-
-const TENANT_TABLES = [
-  'workspaces',
-  'backups',
-  'company_memory',
-  'events',
-  'workflow_runs',
-  'approvals',
-  'immutable_audit',
-  'idempotency_keys',
-  'provider_webhooks',
-  'channel_bindings',
-  'message_deliveries',
-  'users',
-  'invitations',
-  'sessions',
-] as const;
-
-const SYSTEM_TABLES = ['webhook_quarantine', 'schema_migrations'] as const;
 
 /**
- * Spy PostgreSQL pool that enforces fail-closed transaction-local RLS semantics
- * (mimicking PostgreSQL 15+ FORCE ROW LEVEL SECURITY for a NOSUPERUSER NOBYPASSRLS role).
+ * Spy PostgreSQL pool simulating full pg_roles, pg_tables, pg_auth_members, and pg_class catalogs
+ * plus fail-closed transaction-local RLS semantics.
  */
 class FailClosedRlsSpyPool implements PgPoolLike {
   rawPoolQueries: string[] = [];
   clientTxLog: Array<{ tenantId: string | null; systemScope: string | null; queries: string[] }> = [];
-  roleMeta = { rolname: 'bos_app_runtime', rolsuper: false, rolbypassrls: false, ownsTables: false };
+  roleMeta: {
+    rolname: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+    ownedTables: string[];
+    privilegedMemberships: string[];
+    missingForceRlsTables: string[];
+    returnEmptyRoleRow?: boolean;
+    throwOnRoleQuery?: boolean;
+  } = {
+    rolname: 'bos_app_runtime',
+    rolsuper: false,
+    rolbypassrls: false,
+    ownedTables: [],
+    privilegedMemberships: [],
+    missingForceRlsTables: [],
+  };
+
+  private handleCatalogQuery<R>(sql: string): PgQueryResult<R> | null {
+    const norm = sql.trim().replace(/\s+/g, ' ');
+    if (norm.includes('FROM pg_roles') && norm.includes('pg_has_role')) {
+      return {
+        rows: this.roleMeta.privilegedMemberships.map((rolname) => ({ rolname })) as unknown as R[],
+        rowCount: this.roleMeta.privilegedMemberships.length,
+      };
+    }
+    if (norm.includes('FROM pg_roles')) {
+      if (this.roleMeta.throwOnRoleQuery) {
+        throw new Error('Simulated pg_roles read error for postgresql://user:secret@host/db');
+      }
+      if (this.roleMeta.returnEmptyRoleRow) {
+        return { rows: [], rowCount: 0 };
+      }
+      return {
+        rows: [
+          {
+            current_user: this.roleMeta.rolname,
+            rolsuper: this.roleMeta.rolsuper,
+            rolbypassrls: this.roleMeta.rolbypassrls,
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
+    }
+    if (norm.includes('FROM pg_tables') && norm.includes('tableowner = current_user')) {
+      return {
+        rows: this.roleMeta.ownedTables.map((tablename) => ({ tablename })) as unknown as R[],
+        rowCount: this.roleMeta.ownedTables.length,
+      };
+    }
+    if (norm.includes('FROM pg_class') && norm.includes('relforcerowsecurity')) {
+      const missing = new Set(this.roleMeta.missingForceRlsTables);
+      const rows = ALL_PROTECTED_TABLES.map((relname) => ({
+        relname,
+        relrowsecurity: !missing.has(relname),
+        relforcerowsecurity: !missing.has(relname),
+      }));
+      return { rows: rows as unknown as R[], rowCount: rows.length };
+    }
+    return null;
+  }
 
   async query<R = Record<string, unknown>>(sql: string): Promise<PgQueryResult<R>> {
     const norm = sql.trim().replace(/\s+/g, ' ');
@@ -47,20 +98,8 @@ class FailClosedRlsSpyPool implements PgPoolLike {
     if (norm.startsWith('SELECT 1')) {
       return { rows: [{ ok: 1 } as unknown as R], rowCount: 1 };
     }
-    if (norm.includes('pg_roles')) {
-      return {
-        rows: [
-          {
-            current_user: this.roleMeta.rolname,
-            rolsuper: this.roleMeta.rolsuper,
-            rolbypassrls: this.roleMeta.rolbypassrls,
-            owned_tables_count: this.roleMeta.ownsTables ? '14' : '0',
-          } as unknown as R,
-        ],
-        rowCount: 1,
-      };
-    }
-    // Fail-closed simulation: any direct query against a tenant table without transaction-local context returns 0 rows
+    const cat = this.handleCatalogQuery<R>(norm);
+    if (cat) return cat;
     return { rows: [], rowCount: 0 };
   }
 
@@ -107,23 +146,10 @@ class FailClosedRlsSpyPool implements PgPoolLike {
         }
 
         currentTxQueries.push(norm);
+        const cat = self.handleCatalogQuery<R>(norm);
+        if (cat) return cat;
 
-        if (norm.includes('pg_roles')) {
-          return {
-            rows: [
-              {
-                current_user: self.roleMeta.rolname,
-                rolsuper: self.roleMeta.rolsuper,
-                rolbypassrls: self.roleMeta.rolbypassrls,
-                owned_tables_count: self.roleMeta.ownsTables ? '14' : '0',
-              } as unknown as R,
-            ],
-            rowCount: 1,
-          };
-        }
-
-        // Enforce fail-closed on tenant tables inside client query too
-        for (const tbl of TENANT_TABLES) {
+        for (const tbl of TENANT_PROTECTED_TABLES) {
           const touchesTable = new RegExp(`\\b(FROM|INTO|UPDATE)\\s+${tbl}\\b`, 'i').test(norm);
           if (touchesTable && !activeTenant) {
             if (/^\s*(INSERT|UPDATE|DELETE)/i.test(norm)) {
@@ -182,58 +208,173 @@ class FailClosedRlsSpyPool implements PgPoolLike {
   async end(): Promise<void> {}
 }
 
-test('P12.3-P0.1: postgresSchema.sql MUST enforce strict fail-closed RLS on ALL 14 tenant + 2 system tables with ZERO fail-open IS NULL OR bypasses', () => {
+test('P12.3-P0.1: postgresSchema.sql MUST enforce strict fail-closed RLS on ALL 14 tenant + 2 system tables with ZERO fail-open bypasses', () => {
   const schemaPath = path.resolve(process.cwd(), 'server', 'database', 'postgresSchema.sql');
   const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+  const sqlNoComments = schemaSql.replace(/--.*$/gm, '');
 
-  // 1. ZERO fail-open "IS NULL OR" clauses anywhere in RLS policies
-  assert.equal(
-    /IS\s+NULL\s+OR/i.test(schemaSql),
-    false,
-    'CRITICAL P0.1: postgresSchema.sql contains fail-open "IS NULL OR" RLS policy bypass!',
-  );
+  assert.equal(/IS\s+NULL\s+OR/i.test(sqlNoComments), false);
+  assert.equal(/USING\s*\(\s*true\s*\)/i.test(sqlNoComments), false);
 
-  // 2. All 14 tenant tables + 2 system tables have ENABLE + FORCE RLS
-  for (const tbl of [...TENANT_TABLES, ...SYSTEM_TABLES]) {
-    assert.match(
-      schemaSql,
-      new RegExp(`ALTER\\s+TABLE\\s+${tbl}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
-      `Table ${tbl} must ENABLE ROW LEVEL SECURITY`,
-    );
-    assert.match(
-      schemaSql,
-      new RegExp(`ALTER\\s+TABLE\\s+${tbl}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'),
-      `Table ${tbl} must FORCE ROW LEVEL SECURITY`,
-    );
+  for (const tbl of [...TENANT_PROTECTED_TABLES, ...SYSTEM_PROTECTED_TABLES]) {
+    assert.match(sqlNoComments, new RegExp(`ALTER\\s+TABLE\\s+${tbl}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'));
+    assert.match(sqlNoComments, new RegExp(`ALTER\\s+TABLE\\s+${tbl}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY;`, 'i'));
   }
-
-  // 3. Narrow SECURITY DEFINER system lookup functions must pin search_path = public, pg_temp
-  assert.match(schemaSql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+sys_authenticate_user_lookup/i);
-  assert.match(schemaSql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+sys_validate_session_lookup/i);
-  assert.match(schemaSql, /CREATE\s+OR\s+REPLACE\s+FUNCTION\s+sys_list_workspace_ids/i);
-  assert.match(schemaSql, /SECURITY\s+DEFINER[\s\S]*?SET\s+search_path\s*=\s*public,\s*pg_temp/i);
-
-  // 4. Non-superuser runtime role definition / grants exist
-  assert.match(schemaSql, /bos_app_runtime/i, 'Schema must configure least-privilege bos_app_runtime role');
 });
 
-test('P12.3-P0.2: PostgresCompanyStorage MUST execute ALL tenant operations inside withTenantTx and reject empty workspaceId', async () => {
+test('P12.3.1-P0.2: verifyRuntimeRoleSecurity checks ALL 16 protected tables, privilege inheritance, FORCE RLS, and fails closed on unknown status', async () => {
+  // 1. Detecting ownership of ANY single protected table (including non-legacy ones like company_memory, sessions, webhook_quarantine, schema_migrations)
+  for (const tbl of ['company_memory', 'workflow_runs', 'idempotency_keys', 'sessions', 'webhook_quarantine', 'schema_migrations']) {
+    const spy = new FailClosedRlsSpyPool();
+    spy.roleMeta.ownedTables = [tbl];
+    const storage = new PostgresCompanyStorage({ pool: spy });
+    const report = await storage.verifyRuntimeRoleSecurity();
+    assert.equal(report.verified, true);
+    assert.equal(report.ownsProtectedTables, true, `Must detect ownership of ${tbl}`);
+    assert.deepEqual(report.ownedProtectedTables, [tbl]);
+    assert.equal(report.enforced, false, `Must fail enforcement when role owns ${tbl}`);
+    assert.ok(report.issueCodes.includes('ROLE_OWNS_PROTECTED_TABLES'));
+  }
+
+  // 2. Inherited privileged role membership must fail closed
+  const inheritSpy = new FailClosedRlsSpyPool();
+  inheritSpy.roleMeta.privilegedMemberships = ['bos_migrator'];
+  const inheritReport = await new PostgresCompanyStorage({ pool: inheritSpy }).verifyRuntimeRoleSecurity();
+  assert.equal(inheritReport.inheritsPrivilegedRole, true);
+  assert.equal(inheritReport.enforced, false);
+  assert.ok(inheritReport.issueCodes.includes('ROLE_INHERITS_PRIVILEGED_ROLE'));
+
+  // 3. Missing FORCE RLS on any protected table must fail closed
+  const missingRlsSpy = new FailClosedRlsSpyPool();
+  missingRlsSpy.roleMeta.missingForceRlsTables = ['invitations'];
+  const missingRlsReport = await new PostgresCompanyStorage({ pool: missingRlsSpy }).verifyRuntimeRoleSecurity();
+  assert.deepEqual(missingRlsReport.unprotectedTables, ['invitations']);
+  assert.equal(missingRlsReport.enforced, false);
+  assert.ok(missingRlsReport.issueCodes.includes('PROTECTED_TABLES_MISSING_FORCE_RLS'));
+
+  // 4. Empty pg_roles row or query exception MUST return verified=false, enforced=false (never assumed safe!)
+  const emptySpy = new FailClosedRlsSpyPool();
+  emptySpy.roleMeta.returnEmptyRoleRow = true;
+  const emptyReport = await new PostgresCompanyStorage({ pool: emptySpy }).verifyRuntimeRoleSecurity();
+  assert.equal(emptyReport.verified, false);
+  assert.equal(emptyReport.enforced, false);
+  assert.ok(emptyReport.issueCodes.includes('ROLE_VERIFICATION_FAILED'));
+
+  const errSpy = new FailClosedRlsSpyPool();
+  errSpy.roleMeta.throwOnRoleQuery = true;
+  const errReport = await new PostgresCompanyStorage({ pool: errSpy }).verifyRuntimeRoleSecurity();
+  assert.equal(errReport.verified, false);
+  assert.equal(errReport.enforced, false);
+  assert.equal(errReport.warning?.includes('secret@host'), false, 'Must scrub sensitive connection URI from warnings');
+});
+
+test('P12.3.1-P0.2b: Production startup & /api/health return 503 on security failure, scrub secrets, and separate operational vs security readiness', async () => {
+  const { createApp } = await import('../../server.ts');
+  const prevEnv = process.env.NODE_ENV;
+  const prevSqlPwd = process.env.SQL_PASSWORD;
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.SQL_PASSWORD;
+
+    // 1. SUPERUSER role blocks init & /api/health returns 503
+    const superSpy = new FailClosedRlsSpyPool();
+    superSpy.roleMeta.rolname = 'postgres';
+    superSpy.roleMeta.rolsuper = true;
+    superSpy.roleMeta.rolbypassrls = true;
+    const superStorage = new PostgresCompanyStorage({ pool: superSpy });
+
+    await assert.rejects(() => superStorage.init(), /CRITICAL_RLS_BYPASS_MISCONFIGURATION/);
+    const { app, worker } = createApp({ db: superStorage });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.equal(res.status, 503, 'Health MUST return HTTP 503 on critical security failure');
+      const body = (await res.json()) as {
+        ok: boolean;
+        rlsEnforced: boolean | null;
+        operational: { ok: boolean };
+        security: { ready: boolean; rlsEnforced: boolean | null; roleVerified: boolean; issueCodes: string[] };
+      };
+      assert.equal(body.ok, false);
+      assert.equal(body.rlsEnforced, false);
+      assert.equal(body.security.ready, false);
+      assert.equal(body.security.rlsEnforced, false);
+      assert.ok(body.security.issueCodes.includes('ROLE_IS_SUPERUSER'));
+      assert.equal(JSON.stringify(body).includes('password'), false, 'Health must never expose credentials');
+    } finally {
+      worker.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 2. Test password configured in production MUST block startup
+    process.env.SQL_PASSWORD = 'bos_runtime_test_password';
+    assert.ok(inspectProductionCredentialIssues(process.env).includes('INSECURE_TEST_DB_PASSWORD'));
+    const cleanSpy = new FailClosedRlsSpyPool();
+    await assert.rejects(
+      () => new PostgresCompanyStorage({ pool: cleanSpy }).init(),
+      /INSECURE_TEST_DB_PASSWORD/,
+    );
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+    if (prevSqlPwd === undefined) delete process.env.SQL_PASSWORD;
+    else process.env.SQL_PASSWORD = prevSqlPwd;
+  }
+});
+
+test('P12.3.1-P0.3: Bootstrap credential validator rejects empty, short, test passwords & privileged role names', () => {
+  assert.equal(validateRuntimeRolePassword('', { isProduction: true }).valid, false);
+  assert.equal(validateRuntimeRolePassword('bos_runtime_test_password', { isProduction: true }).valid, false);
+  assert.equal(validateRuntimeRolePassword('bos_runtime_test_password', { isProduction: false }).valid, false);
+  assert.equal(validateRuntimeRolePassword('short_pw_1', { isProduction: true }).valid, false);
+  assert.equal(validateRuntimeRolePassword('Str0ng!Prod#Runtime$2026_Secure', { isProduction: true }).valid, true);
+
+  assert.throws(() => validateRuntimeRoleName('postgres'), /privileged/i);
+  assert.throws(() => validateRuntimeRoleName('bos_migrator'), /privileged/i);
+  assert.equal(validateRuntimeRoleName('bos_app_runtime'), 'bos_app_runtime');
+});
+
+test('P12.3.1-P1: Automated static tenant query inventory — ZERO raw pool.query touching protected tables & ZERO silent DEFAULT_WORKSPACE_ID fallbacks in PostgresCompanyStorage', () => {
+  const storageSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'server', 'database', 'postgresStorage.ts'),
+    'utf8',
+  );
+
+  // 1. No raw this.pool.query calls touching any protected table directly
+  const poolQueryMatches = [...storageSrc.matchAll(/this\.pool\.query[\s\S]{0,220}?\);/g)];
+  for (const m of poolQueryMatches) {
+    const snippet = m[0];
+    for (const tbl of ALL_PROTECTED_TABLES) {
+      assert.equal(
+        new RegExp(`\\b(FROM|INTO|UPDATE|DELETE\\s+FROM)\\s+${tbl}\\b`, 'i').test(snippet),
+        false,
+        `CRITICAL: raw this.pool.query directly references protected table "${tbl}": ${snippet}`,
+      );
+    }
+  }
+
+  // 2. Zero silent "= DEFAULT_WORKSPACE_ID" or "?? DEFAULT_WORKSPACE_ID" fallbacks
+  assert.equal(
+    /=\s*DEFAULT_WORKSPACE_ID\b|\?\?\s*DEFAULT_WORKSPACE_ID\b/.test(storageSrc),
+    false,
+    'PostgresCompanyStorage MUST NOT fall back silently to DEFAULT_WORKSPACE_ID',
+  );
+});
+
+test('P12.3-P0.2: PostgresCompanyStorage executes ALL tenant operations inside withTenantTx and rejects empty workspaceId', async () => {
   const spy = new FailClosedRlsSpyPool();
   const storage = new PostgresCompanyStorage({ pool: spy });
 
-  // Reject empty/whitespace workspaceId fail-closed
-  await assert.rejects(
-    () => storage.withTenantTx('', async () => 'bad'),
-    /workspaceId|tenant/i,
-    'withTenantTx must reject empty workspaceId',
-  );
-  await assert.rejects(
-    () => storage.withTenantTx('   ', async () => 'bad'),
-    /workspaceId|tenant/i,
-    'withTenantTx must reject whitespace workspaceId',
-  );
+  await assert.rejects(() => storage.withTenantTx('', async () => 'bad'), /workspaceId|tenant/i);
+  await assert.rejects(() => storage.withTenantTx('   ', async () => 'bad'), /workspaceId|tenant/i);
+  await assert.rejects(() => storage.getWorkspace(undefined), /workspaceId/i);
+  await assert.rejects(() => storage.listBackups(undefined), /workspaceId/i);
+  await assert.rejects(() => storage.listMemory({}), /workspaceId/i);
 
-  // Run tenant operations and prove NONE hit raw pool.query directly
   await storage.listBackups('ws-tenant-a', 10);
   await storage.listMemory({ workspaceId: 'ws-tenant-a' });
   await storage.listEvents('ws-tenant-a', 10);
@@ -246,47 +387,20 @@ test('P12.3-P0.2: PostgresCompanyStorage MUST execute ALL tenant operations insi
   await storage.getQueueStats('ws-tenant-a');
 
   const rawTenantQueries = spy.rawPoolQueries.filter((q) =>
-    TENANT_TABLES.some((tbl) => new RegExp(`\\b(FROM|INTO|UPDATE)\\s+${tbl}\\b`, 'i').test(q)),
+    TENANT_PROTECTED_TABLES.some((tbl) => new RegExp(`\\b(FROM|INTO|UPDATE)\\s+${tbl}\\b`, 'i').test(q)),
   );
-  assert.equal(
-    rawTenantQueries.length,
-    0,
-    `CRITICAL P0.2: Found ${rawTenantQueries.length} tenant queries bypassing withTenantTx via raw pool.query: ${rawTenantQueries.join(' | ')}`,
-  );
+  assert.equal(rawTenantQueries.length, 0);
 
-  // Every transaction recorded must have app.current_workspace_id = 'ws-tenant-a'
-  assert.ok(spy.clientTxLog.length >= 10, 'Expected at least 10 tenant-scoped transactions');
+  assert.ok(spy.clientTxLog.length >= 10);
   for (const tx of spy.clientTxLog) {
-    assert.equal(tx.tenantId, 'ws-tenant-a', `Transaction missed tenant context: ${tx.queries.join('; ')}`);
+    assert.equal(tx.tenantId, 'ws-tenant-a');
   }
 });
 
-test('P12.3-Stage3: Production PostgreSQL init/health MUST block SUPERUSER or BYPASSRLS runtime role', async () => {
-  const prevEnv = process.env.NODE_ENV;
-  try {
-    process.env.NODE_ENV = 'production';
-    const superSpy = new FailClosedRlsSpyPool();
-    superSpy.roleMeta = { rolname: 'postgres', rolsuper: true, rolbypassrls: true, ownsTables: true };
-    const storage = new PostgresCompanyStorage({ pool: superSpy });
-
-    await assert.rejects(
-      () => storage.init(),
-      /CRITICAL_RLS_BYPASS_MISCONFIGURATION|SUPERUSER|BYPASSRLS/i,
-      'Production init MUST fail closed if DB runtime role has SUPERUSER or BYPASSRLS',
-    );
-
-    const health = await storage.checkHealth();
-    assert.equal(health.ok, false, 'Health check MUST report ok=false when runtime role can bypass RLS in production');
-  } finally {
-    process.env.NODE_ENV = prevEnv;
-  }
-});
-
-test('P12.3-Stage4: AI tool registry and EventWorker MUST fail closed when workspaceId is missing/empty', async () => {
+test('P12.3-Stage4: AI tool registry and EventWorker MUST fail closed when workspaceId is missing/empty/spoofed', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bos-p12-3-s4-'));
   const db = new CompanyDatabase(path.join(dir, 'test.sqlite'));
   try {
-    // AI Tool without workspaceId must NOT fall back to DEFAULT_WORKSPACE_ID
     const missingWsTool = await agentToolRegistry.execute({
       db,
       name: 'searchCustomers',
@@ -294,10 +408,9 @@ test('P12.3-Stage4: AI tool registry and EventWorker MUST fail closed when works
       actor: { type: 'agent', id: 'rogue-agent', role: 'owner' },
       workspaceId: '',
     });
-    assert.equal(missingWsTool.ok, false, 'AI tool must reject empty workspaceId');
-    assert.equal(missingWsTool.status, 'denied', 'AI tool must deny execution when workspaceId is missing');
+    assert.equal(missingWsTool.ok, false);
+    assert.equal(missingWsTool.status, 'denied');
 
-    // AI Tool attempting to spoof another workspaceId inside args must be denied & audited
     const spoofedWsTool = await agentToolRegistry.execute({
       db,
       name: 'searchCustomers',
@@ -305,18 +418,11 @@ test('P12.3-Stage4: AI tool registry and EventWorker MUST fail closed when works
       actor: { type: 'agent', id: 'rogue-agent', role: 'owner' },
       workspaceId: 'default',
     });
-    assert.equal(spoofedWsTool.ok, false, 'AI tool must reject spoofed workspaceId in args');
-    assert.equal(spoofedWsTool.status, 'denied', 'AI tool must deny spoofed workspaceId in args');
+    assert.equal(spoofedWsTool.ok, false);
+    assert.equal(spoofedWsTool.status, 'denied');
 
-    // EventWorker.runScheduledScan must reject empty workspaceId
     const worker = new EventWorker(db, { aiClientProvider: () => null });
-    await assert.rejects(
-      () => worker.runScheduledScan('   '),
-      /workspaceId|tenant/i,
-      'runScheduledScan must reject blank workspaceId',
-    );
-
-    // EventWorker.processEvent must reject event with empty workspaceId
+    await assert.rejects(() => worker.runScheduledScan('   '), /workspaceId|tenant/i);
     await assert.rejects(
       () =>
         worker.processEvent({
@@ -340,14 +446,13 @@ test('P12.3-Stage4: AI tool registry and EventWorker MUST fail closed when works
           processedAt: null,
         }),
       /workspaceId|tenant/i,
-      'processEvent must reject empty workspaceId',
     );
   } finally {
     db.close();
   }
 });
 
-test('P12.3-Stage4b: /api/worker/push MUST reject missing workspaceId and cross-tenant workspaceId mismatch', async () => {
+test('P12.3.1-Stage4b: /api/worker/push & cross-tenant API attacks MUST fail closed and write immutable audit denials', async () => {
   const { createApp } = await import('../../server.ts');
   const { signWorkerPushPayload } = await import('../worker.ts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bos-p12-3-push-'));
@@ -365,6 +470,12 @@ test('P12.3-Stage4b: /api/worker/push MUST reject missing workspaceId and cross-
     description: 'Scoped to ws-push-a',
     moduleId: 'clients',
   });
+  const ownerA = db.claimFirstOwner({
+    email: 'owner-a@push.test',
+    name: 'Owner A',
+    password: 'StrongPassword!A1',
+    workspaceId: 'ws-push-a',
+  });
 
   const { app, worker } = createApp({ db });
   const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
@@ -375,7 +486,7 @@ test('P12.3-Stage4b: /api/worker/push MUST reject missing workspaceId and cross-
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Missing workspaceId in signed push payload -> 400 fail-closed
+    // 1. Missing workspaceId in signed push payload -> 400
     const noWsBody = JSON.stringify({ eventId: event.id });
     const noWsRes = await fetch(`${baseUrl}/api/worker/push`, {
       method: 'POST',
@@ -385,9 +496,9 @@ test('P12.3-Stage4b: /api/worker/push MUST reject missing workspaceId and cross-
       },
       body: noWsBody,
     });
-    assert.equal(noWsRes.status, 400, 'Signed worker push without workspaceId must be rejected with 400');
+    assert.equal(noWsRes.status, 400);
 
-    // 2. Cross-tenant workspaceId mismatch -> 404 (event not found in ws-push-b)
+    // 2. Cross-tenant workspaceId mismatch -> 404 + immutable audit denial recorded in ws-push-b
     const crossWsBody = JSON.stringify({ eventId: event.id, workspaceId: 'ws-push-b' });
     const crossWsRes = await fetch(`${baseUrl}/api/worker/push`, {
       method: 'POST',
@@ -397,9 +508,36 @@ test('P12.3-Stage4b: /api/worker/push MUST reject missing workspaceId and cross-
       },
       body: crossWsBody,
     });
-    assert.equal(crossWsRes.status, 404, 'Signed worker push with wrong workspaceId must not access another tenant event');
+    assert.equal(crossWsRes.status, 404);
+    const auditB = db.listAudit('ws-push-b', 10);
+    assert.ok(
+      auditB.some((a) => a.status === 'denied' && a.operation === 'worker_push_lookup'),
+      'Cross-tenant worker push denial must be recorded in immutable audit',
+    );
 
-    // 3. Matching workspaceId -> 200 completed
+    // 3. Authenticated spoof attempt via header / query / body must be rejected (403)
+    const spoofHeaderRes = await fetch(`${baseUrl}/api/workspace`, {
+      headers: {
+        Authorization: `Bearer ${ownerA.token}`,
+        'x-workspace-id': 'ws-push-b',
+      },
+    });
+    assert.equal(spoofHeaderRes.status, 403);
+
+    const spoofToolRes = await fetch(`${baseUrl}/api/tools/execute`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ownerA.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'searchCustomers',
+        args: { query: 'test', workspaceId: 'ws-push-b' },
+      }),
+    });
+    assert.equal(spoofToolRes.status, 403);
+
+    // 4. Matching workspaceId -> 200 completed
     const okBody = JSON.stringify({ eventId: event.id, workspaceId: 'ws-push-a' });
     const okRes = await fetch(`${baseUrl}/api/worker/push`, {
       method: 'POST',

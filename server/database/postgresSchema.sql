@@ -134,11 +134,15 @@ CREATE TABLE IF NOT EXISTS immutable_audit (
 CREATE INDEX IF NOT EXISTS idx_audit_ws_ts ON immutable_audit(workspace_id, timestamp DESC);
 
 CREATE OR REPLACE FUNCTION prevent_immutable_audit_mutation()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
 BEGIN
   RAISE EXCEPTION 'immutable_audit rows are append-only and cannot be modified or deleted';
 END;
-$$ LANGUAGE plpgsql;
+$$;
+REVOKE ALL ON FUNCTION prevent_immutable_audit_mutation() FROM PUBLIC;
 
 DROP TRIGGER IF EXISTS trg_immutable_audit_no_update ON immutable_audit;
 CREATE TRIGGER trg_immutable_audit_no_update
@@ -391,13 +395,14 @@ CREATE POLICY p_webhook_quarantine_system_scope ON webhook_quarantine
   USING (current_setting('app.system_scope', true) = 'webhook_quarantine')
   WITH CHECK (current_setting('app.system_scope', true) = 'webhook_quarantine');
 
--- 16. Schema migrations (Global System Table — read-only for runtime role)
+-- 16. Schema migrations (Global System Table — strictly gated by app.system_scope, read-only)
 ALTER TABLE schema_migrations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE schema_migrations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_schema_migrations_read_only ON schema_migrations;
-CREATE POLICY p_schema_migrations_read_only ON schema_migrations
+DROP POLICY IF EXISTS p_schema_migrations_system_scope ON schema_migrations;
+CREATE POLICY p_schema_migrations_system_scope ON schema_migrations
   FOR SELECT
-  USING (true);
+  USING (current_setting('app.system_scope', true) = 'schema_migrations');
 
 -- ============================================================================
 -- P12.3 NARROW SECURITY DEFINER SYSTEM LOOKUP FUNCTIONS
@@ -434,7 +439,10 @@ STABLE
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-  SELECT EXISTS(SELECT 1 FROM public.workspaces w WHERE w.id = p_workspace_id);
+  SELECT CASE
+    WHEN NULLIF(TRIM(p_workspace_id), '') IS NULL THEN FALSE
+    ELSE EXISTS(SELECT 1 FROM public.workspaces w WHERE w.id = TRIM(p_workspace_id))
+  END;
 $$;
 
 CREATE OR REPLACE FUNCTION sys_authenticate_user_lookup(p_email TEXT)
@@ -454,7 +462,8 @@ SET search_path = public, pg_temp
 AS $$
   SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.password_hash, u.created_at
   FROM public.users u
-  WHERE u.email = LOWER(TRIM(p_email))
+  WHERE NULLIF(TRIM(p_email), '') IS NOT NULL
+    AND u.email = LOWER(TRIM(p_email))
   LIMIT 1;
 $$;
 
@@ -477,7 +486,8 @@ AS $$
   SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.created_at, s.expires_at, s.revoked_at
   FROM public.sessions s
   JOIN public.users u ON u.id = s.user_id
-  WHERE s.token_hash = p_token_hash
+  WHERE NULLIF(TRIM(p_token_hash), '') IS NOT NULL
+    AND s.token_hash = TRIM(p_token_hash)
   LIMIT 1;
 $$;
 
@@ -490,7 +500,8 @@ SET search_path = public, pg_temp
 AS $$
   SELECT i.workspace_id
   FROM public.invitations i
-  WHERE i.token_hash = p_token_hash
+  WHERE NULLIF(TRIM(p_token_hash), '') IS NOT NULL
+    AND i.token_hash = TRIM(p_token_hash)
   LIMIT 1;
 $$;
 
@@ -503,7 +514,8 @@ SET search_path = public, pg_temp
 AS $$
   SELECT u.workspace_id
   FROM public.users u
-  WHERE u.id = p_user_id
+  WHERE NULLIF(TRIM(p_user_id), '') IS NOT NULL
+    AND u.id = TRIM(p_user_id)
   LIMIT 1;
 $$;
 
@@ -517,7 +529,8 @@ AS $$
   SELECT u.workspace_id
   FROM public.sessions s
   JOIN public.users u ON u.id = s.user_id
-  WHERE s.token_hash = p_token_hash
+  WHERE NULLIF(TRIM(p_token_hash), '') IS NOT NULL
+    AND s.token_hash = TRIM(p_token_hash)
   LIMIT 1;
 $$;
 
@@ -530,7 +543,10 @@ SET search_path = public, pg_temp
 AS $$
   SELECT cb.workspace_id, cb.client_id
   FROM public.channel_bindings cb
-  WHERE cb.channel = p_channel AND cb.external_id = p_external_id;
+  WHERE NULLIF(TRIM(p_channel), '') IS NOT NULL
+    AND NULLIF(TRIM(p_external_id), '') IS NOT NULL
+    AND cb.channel = TRIM(p_channel)
+    AND cb.external_id = TRIM(p_external_id);
 $$;
 
 CREATE OR REPLACE FUNCTION sys_resolve_delivery_workspaces(p_channel TEXT, p_external_message_id TEXT)
@@ -542,7 +558,10 @@ SET search_path = public, pg_temp
 AS $$
   SELECT DISTINCT md.workspace_id
   FROM public.message_deliveries md
-  WHERE md.channel = p_channel AND md.external_message_id = p_external_message_id;
+  WHERE NULLIF(TRIM(p_channel), '') IS NOT NULL
+    AND NULLIF(TRIM(p_external_message_id), '') IS NOT NULL
+    AND md.channel = TRIM(p_channel)
+    AND md.external_message_id = TRIM(p_external_message_id);
 $$;
 
 CREATE OR REPLACE FUNCTION sys_peek_next_due_event_workspace(p_now TIMESTAMPTZ)
@@ -554,8 +573,11 @@ SET search_path = public, pg_temp
 AS $$
   SELECT e.workspace_id
   FROM public.events e
-  WHERE (e.status = 'pending' AND e.next_run_at <= p_now)
-     OR (e.status = 'processing' AND COALESCE(e.lease_expires_at, '-infinity'::timestamptz) <= p_now)
+  WHERE p_now IS NOT NULL
+    AND (
+      (e.status = 'pending' AND e.next_run_at <= p_now)
+      OR (e.status = 'processing' AND COALESCE(e.lease_expires_at, '-infinity'::timestamptz) <= p_now)
+    )
   ORDER BY e.created_at ASC
   LIMIT 1;
 $$;
@@ -569,7 +591,8 @@ SET search_path = public, pg_temp
 AS $$
   SELECT e.workspace_id
   FROM public.events e
-  WHERE e.id = p_event_id
+  WHERE NULLIF(TRIM(p_event_id), '') IS NOT NULL
+    AND e.id = TRIM(p_event_id)
   LIMIT 1;
 $$;
 
@@ -639,5 +662,6 @@ INSERT INTO schema_migrations (version, name)
 VALUES (2, 'production_postgres_multitenant_v2'),
        (3, 'p11_tenant_webhooks_quarantine_single_owner_v3'),
        (4, 'p12_postgres_row_level_security_rls_v4'),
-       (5, 'p12_3_fail_closed_rls_and_runtime_roles_v5')
+       (5, 'p12_3_fail_closed_rls_and_runtime_roles_v5'),
+       (6, 'p12_3_1_strict_system_scope_and_fn_guards_v6')
 ON CONFLICT (version) DO NOTHING;

@@ -1,5 +1,4 @@
 import {
-  DEFAULT_WORKSPACE_ID,
   canonicalHash,
   genId,
   type ServerApprovalRecord,
