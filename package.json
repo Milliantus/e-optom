@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/*.test.ts src/**/*.test.ts"
+    "test": "tsx --test server/*.test.ts server/database/*.test.ts src/**/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

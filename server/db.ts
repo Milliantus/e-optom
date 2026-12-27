@@ -1134,7 +1134,15 @@ export class CompanyDatabase implements CompanyStorage {
     return mapEventRow(updated);
   }
 
-  completeEvent(id: string): void {
+  completeEvent(id: string, workspaceId?: string): void {
+    if (workspaceId) {
+      this.db
+        .prepare(
+          "UPDATE events SET status = 'completed', processed_at = ?, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND workspace_id = ?",
+        )
+        .run(new Date().toISOString(), id, workspaceId);
+      return;
+    }
     this.db
       .prepare(
         "UPDATE events SET status = 'completed', processed_at = ?, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?",
@@ -1142,8 +1150,10 @@ export class CompanyDatabase implements CompanyStorage {
       .run(new Date().toISOString(), id);
   }
 
-  failEvent(id: string, errorMessage: string): QueueEventStatus {
-    const row = this.db.prepare('SELECT attempts, max_attempts FROM events WHERE id = ?').get(id) as
+  failEvent(id: string, errorMessage: string, workspaceId?: string): QueueEventStatus {
+    const row = (workspaceId
+      ? this.db.prepare('SELECT attempts, max_attempts FROM events WHERE id = ? AND workspace_id = ?').get(id, workspaceId)
+      : this.db.prepare('SELECT attempts, max_attempts FROM events WHERE id = ?').get(id)) as
       | { attempts: number; max_attempts: number }
       | undefined;
     if (!row) return 'dead_letter';
@@ -1153,9 +1163,17 @@ export class CompanyDatabase implements CompanyStorage {
     const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, Math.max(0, row.attempts - 1)));
     const nextRunAt = new Date(Date.now() + backoffMs).toISOString();
 
-    this.db
-      .prepare('UPDATE events SET status = ?, last_error = ?, next_run_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?')
-      .run(nextStatus, errorMessage.slice(0, 600), nextRunAt, id);
+    if (workspaceId) {
+      this.db
+        .prepare(
+          'UPDATE events SET status = ?, last_error = ?, next_run_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND workspace_id = ?',
+        )
+        .run(nextStatus, errorMessage.slice(0, 600), nextRunAt, id, workspaceId);
+    } else {
+      this.db
+        .prepare('UPDATE events SET status = ?, last_error = ?, next_run_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ?')
+        .run(nextStatus, errorMessage.slice(0, 600), nextRunAt, id);
+    }
     return nextStatus;
   }
 
@@ -1166,8 +1184,10 @@ export class CompanyDatabase implements CompanyStorage {
     return rows.map(mapEventRow);
   }
 
-  getEventById(id: string): PersistentEventRecord | null {
-    const row = this.db.prepare('SELECT * FROM events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  getEventById(id: string, workspaceId?: string): PersistentEventRecord | null {
+    const row = (workspaceId
+      ? this.db.prepare('SELECT * FROM events WHERE id = ? AND workspace_id = ?').get(id, workspaceId)
+      : this.db.prepare('SELECT * FROM events WHERE id = ?').get(id)) as Record<string, unknown> | undefined;
     return row ? mapEventRow(row) : null;
   }
 

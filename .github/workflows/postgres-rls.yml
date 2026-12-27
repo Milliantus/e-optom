@@ -1,30 +1,30 @@
-name: PostgreSQL RLS Multi-Tenant Test Suite
+name: PostgreSQL Fail-Closed RLS & Security Proof
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'p12.3-*']
   pull_request:
     branches: [main]
 
 jobs:
   postgres-rls-test:
-    name: PostgreSQL 15 Row Level Security (RLS) Isolation
+    name: PostgreSQL 15 Fail-Closed RLS (Non-Superuser bos_app_runtime)
     runs-on: ubuntu-latest
 
     services:
       postgres:
         image: postgres:15-alpine
         env:
-          POSTGRES_USER: test_user
-          POSTGRES_PASSWORD: test_password
+          POSTGRES_USER: bos_migrator
+          POSTGRES_PASSWORD: migrator_test_password
           POSTGRES_DB: business_os_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -U bos_migrator -d business_os_test"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries 10
+          --health-retries 12
 
     steps:
       - name: Checkout repository
@@ -39,12 +39,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run PostgreSQL RLS Multi-Tenant Test Suite
+      - name: Typecheck & Production Build
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Run Full Backend & Security Test Suite
+        run: npm test
+
+      - name: Run Real PostgreSQL 15+ Fail-Closed RLS Suite as Non-Superuser bos_app_runtime
         env:
-          SQL_HOST: 127.0.0.1
-          SQL_PORT: 5432
-          SQL_USER: test_user
-          SQL_PASSWORD: test_password
-          SQL_DB_NAME: business_os_test
-          DATABASE_URL: postgres://test_user:test_password@127.0.0.1:5432/business_os_test
+          REQUIRE_LIVE_POSTGRES: 'true'
+          PG_MIGRATION_URL: postgres://bos_migrator:migrator_test_password@127.0.0.1:5432/business_os_test
+          DATABASE_URL: postgres://bos_app_runtime:bos_runtime_test_password@127.0.0.1:5432/business_os_test
         run: npx tsx --test server/database/postgresRls.test.ts

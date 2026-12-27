@@ -59,6 +59,7 @@ test('Scenario A: customer message -> persistent queue -> classification -> appr
     db,
     name: 'sendCustomerMessage',
     args: { conversationId: 'conv-1', text: 'Статус ПР-401: 62%, по графику.' },
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'user', id: 'owner@test.ru', role: 'owner', bypassApproval: true },
   });
   assert.equal(sendRes.ok, true);
@@ -117,6 +118,7 @@ test('Scenario B: production delay event -> worker creates approval -> executing
     db,
     name: String(createdApr.payload.toolName || 'createTask'),
     args: (createdApr.payload.args as Record<string, unknown>) ?? { title: createdApr.title },
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'user', id: 'owner', bypassApproval: true, approvalId: createdApr.id },
   });
   assert.equal(exec.ok, true);
@@ -168,6 +170,7 @@ test('Scenario D: restart recovery resumes stuck processing events and idempoten
     name: 'createTask',
     args: { title: 'Уникальная задача' },
     idempotencyKey: 'idem-task-1',
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'user', id: 'owner', bypassApproval: true },
   });
   const r2 = await agentToolRegistry.execute({
@@ -175,6 +178,7 @@ test('Scenario D: restart recovery resumes stuck processing events and idempoten
     name: 'createTask',
     args: { title: 'Уникальная задача' },
     idempotencyKey: 'idem-task-1',
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'user', id: 'owner', bypassApproval: true },
   });
   assert.equal(r1.ok, true);
@@ -207,6 +211,7 @@ test('Security: optimistic concurrency, backup before import, immutable audit, p
     db,
     name: 'createTask',
     args: { title: 'Запрещённая задача' },
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'agent', id: 'company-ai' },
   });
   assert.equal(denied.status, 'denied');
@@ -216,6 +221,7 @@ test('Security: optimistic concurrency, backup before import, immutable audit, p
     db,
     name: 'getOrder',
     args: {},
+    workspaceId: DEFAULT_WORKSPACE_ID,
     actor: { type: 'agent', id: 'company-ai' },
   });
   assert.equal(badArgs.ok, false);

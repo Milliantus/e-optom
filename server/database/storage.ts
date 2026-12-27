@@ -25,12 +25,22 @@ import type {
 
 export type MaybePromise<T> = T | Promise<T>;
 
+export interface RuntimeRoleSecurityReport {
+  roleName: string;
+  isSuperuser: boolean;
+  hasBypassRls: boolean;
+  ownsProtectedTables: boolean;
+  enforced: boolean;
+  warning?: string;
+}
+
 export interface StorageHealthReport {
   ok: boolean;
   provider: string;
   path: string;
   version: number;
   backupsCount: number;
+  rlsSecurity?: RuntimeRoleSecurityReport;
   error?: string;
 }
 
@@ -126,10 +136,10 @@ export interface CompanyStorage {
     leaseOwner?: string,
     leaseDurationMs?: number,
   ): MaybePromise<PersistentEventRecord | null>;
-  completeEvent(id: string): MaybePromise<void>;
-  failEvent(id: string, errorMessage: string): MaybePromise<QueueEventStatus>;
+  completeEvent(id: string, workspaceId?: string): MaybePromise<void>;
+  failEvent(id: string, errorMessage: string, workspaceId?: string): MaybePromise<QueueEventStatus>;
   listEvents(workspaceId?: string, limit?: number): MaybePromise<PersistentEventRecord[]>;
-  getEventById?(id: string): MaybePromise<PersistentEventRecord | null>;
+  getEventById?(id: string, workspaceId?: string): MaybePromise<PersistentEventRecord | null>;
   getQueueStats(workspaceId?: string): MaybePromise<{
     pending: number;
     processing: number;
@@ -248,7 +258,7 @@ export interface CompanyStorage {
     workspaceId?: string;
   }): MaybePromise<DbUser>;
   authenticateUser(email: string, password: string): MaybePromise<DbUser | null>;
-  createSession(userId: string): MaybePromise<string>;
+  createSession(userId: string, workspaceId?: string): MaybePromise<string>;
   listUsersByWorkspace(workspaceId: string): MaybePromise<DbUser[]>;
   updateUserRole(userId: string, workspaceId: string, nextRole: UserRole): MaybePromise<DbUser | null>;
   createInvitation(input: {
@@ -261,8 +271,8 @@ export interface CompanyStorage {
   listInvitations(workspaceId: string): MaybePromise<Array<Omit<InvitationRecord, 'tokenHash'>>>;
   acceptInvitation(params: { inviteToken: string; name: string; password: string }): MaybePromise<DbUser>;
   getUserBySessionToken(token: string): MaybePromise<DbUser | null>;
-  deleteSession(token: string): MaybePromise<void>;
-  revokeUserSessions(userId: string): MaybePromise<number>;
+  deleteSession(token: string, workspaceId?: string): MaybePromise<void>;
+  revokeUserSessions(userId: string, workspaceId?: string): MaybePromise<number>;
 
   // Policy Check
   checkPolicy(level: PermissionLevel, workspaceId?: string): MaybePromise<PermissionDecision>;

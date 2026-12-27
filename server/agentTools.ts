@@ -150,7 +150,47 @@ export class AgentToolRegistry {
     result: Record<string, unknown>;
     approval?: ServerApprovalRecord;
   }> {
-    const wsId = params.workspaceId?.trim() || DEFAULT_WORKSPACE_ID;
+    const wsId = typeof params.workspaceId === 'string' ? params.workspaceId.trim() : '';
+    if (!wsId) {
+      return {
+        ok: false,
+        status: 'denied',
+        result: {
+          error: 'Выполнение AI-инструмента заблокировано: отсутствует обязательный tenant-контекст (workspaceId).',
+        },
+      };
+    }
+
+    const argWs =
+      (typeof params.args?.workspaceId === 'string' && params.args.workspaceId.trim()) ||
+      (typeof params.args?.workspace_id === 'string' && params.args.workspace_id.trim()) ||
+      '';
+    if (argWs && argWs !== wsId) {
+      await params.db.appendAudit({
+        workspaceId: wsId,
+        actorType: params.actor.type,
+        actorId: params.actor.id,
+        initiatingEvent: `tool:${params.name}`,
+        targetModule: 'security',
+        targetEntityId: null,
+        operation: params.name,
+        permissionLevel: 'sensitive',
+        permissionDecision: 'denied_tenant_spoofing',
+        approvalId: null,
+        payloadHash: canonicalHash({ tool: params.name, args: params.args }),
+        status: 'denied',
+        resultSummary: `Попытка подмены workspaceId в аргументах AI-инструмента ${params.name} (${argWs} != ${wsId}).`,
+        errorMessage: null,
+      });
+      return {
+        ok: false,
+        status: 'denied',
+        result: {
+          error: `Отклонено: попытка подмены workspaceId в аргументах инструмента ${params.name}.`,
+        },
+      };
+    }
+
     const tool = this.tools.get(params.name);
     if (!tool) {
       return {

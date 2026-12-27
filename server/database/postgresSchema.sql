@@ -1,6 +1,12 @@
 -- Production PostgreSQL Schema for Company AI OS ("Карта компании — Business OS")
 -- Compatible with Cloud SQL for PostgreSQL 15+
--- Enforce strict workspace_id isolation, optimistic concurrency, leasing, and immutable audit triggers.
+-- P12.3: Strict Fail-Closed Row Level Security (RLS), Least-Privilege Runtime Role Grants,
+--        Optimistic Concurrency, Queue Leasing, Immutable Audit Triggers, and Narrow SECURITY DEFINER Lookups.
+--
+-- IMPORTANT ROLE SEPARATION:
+--   * Execute this schema / migrations using the migration/owner role (e.g. `postgres`, `cloudsqlsuperuser`, or `bos_migrator`).
+--   * Run the application backend strictly using the non-superuser runtime role `bos_app_runtime`
+--     created with: NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE (see server/database/postgresRoles.sql).
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -229,223 +235,409 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 
-INSERT INTO schema_migrations (version, name)
-VALUES (2, 'production_postgres_multitenant_v2'),
-       (3, 'p11_tenant_webhooks_quarantine_single_owner_v3'),
-       (4, 'p12_postgres_row_level_security_rls_v4')
-ON CONFLICT (version) DO NOTHING;
-
 -- ============================================================================
--- P0.2 PostgreSQL Row Level Security (RLS) & Multi-Tenant Isolation Policies
--- Enforces tenant boundary at the database engine level via app.current_workspace_id
+-- P12.3 STRICT FAIL-CLOSED PostgreSQL Row Level Security (RLS)
+--
+-- ZERO fail-open bypasses: when app.current_workspace_id is unset, empty, or
+-- invalid, NULLIF(current_setting('app.current_workspace_id', true), '')
+-- evaluates to NULL and `col = NULL` evaluates to UNKNOWN (deny all).
+--   * SELECT returns 0 rows
+--   * INSERT / UPDATE fails with RLS violation
+--   * DELETE affects 0 rows
 -- ============================================================================
 
--- 1. Workspaces
+-- 1. Workspaces (Tenant-Scoped)
 ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY;
 ALTER TABLE workspaces FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_workspaces_tenant_isolation ON workspaces;
 CREATE POLICY p_workspaces_tenant_isolation ON workspaces
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR id = current_setting('app.current_workspace_id', true)
-  );
+  USING (id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 2. Backups
+-- 2. Backups (Tenant-Scoped)
 ALTER TABLE backups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE backups FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_backups_tenant_isolation ON backups;
 CREATE POLICY p_backups_tenant_isolation ON backups
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 3. Company memory
+-- 3. Company memory (Tenant-Scoped)
 ALTER TABLE company_memory ENABLE ROW LEVEL SECURITY;
 ALTER TABLE company_memory FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_company_memory_tenant_isolation ON company_memory;
 CREATE POLICY p_company_memory_tenant_isolation ON company_memory
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 4. Events
+-- 4. Events (Tenant-Scoped)
 ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE events FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_events_tenant_isolation ON events;
 CREATE POLICY p_events_tenant_isolation ON events
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 5. Workflow runs
+-- 5. Workflow runs (Tenant-Scoped)
 ALTER TABLE workflow_runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE workflow_runs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_workflow_runs_tenant_isolation ON workflow_runs;
 CREATE POLICY p_workflow_runs_tenant_isolation ON workflow_runs
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 6. Approvals
+-- 6. Approvals (Tenant-Scoped)
 ALTER TABLE approvals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE approvals FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_approvals_tenant_isolation ON approvals;
 CREATE POLICY p_approvals_tenant_isolation ON approvals
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 7. Immutable audit
+-- 7. Immutable audit (Tenant-Scoped, append-only)
 ALTER TABLE immutable_audit ENABLE ROW LEVEL SECURITY;
 ALTER TABLE immutable_audit FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_immutable_audit_tenant_isolation ON immutable_audit;
 CREATE POLICY p_immutable_audit_tenant_isolation ON immutable_audit
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 8. Idempotency keys
+-- 8. Idempotency keys (Tenant-Scoped)
 ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE idempotency_keys FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_idempotency_keys_tenant_isolation ON idempotency_keys;
 CREATE POLICY p_idempotency_keys_tenant_isolation ON idempotency_keys
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 9. Provider webhooks
+-- 9. Provider webhooks (Tenant-Scoped)
 ALTER TABLE provider_webhooks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE provider_webhooks FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_provider_webhooks_tenant_isolation ON provider_webhooks;
 CREATE POLICY p_provider_webhooks_tenant_isolation ON provider_webhooks
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 10. Channel bindings
+-- 10. Channel bindings (Tenant-Scoped)
 ALTER TABLE channel_bindings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE channel_bindings FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_channel_bindings_tenant_isolation ON channel_bindings;
 CREATE POLICY p_channel_bindings_tenant_isolation ON channel_bindings
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 11. Message deliveries
+-- 11. Message deliveries (Tenant-Scoped)
 ALTER TABLE message_deliveries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE message_deliveries FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_message_deliveries_tenant_isolation ON message_deliveries;
 CREATE POLICY p_message_deliveries_tenant_isolation ON message_deliveries
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 12. Users
+-- 12. Users (Tenant-Scoped)
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_users_tenant_isolation ON users;
 CREATE POLICY p_users_tenant_isolation ON users
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 13. Invitations
+-- 13. Invitations (Tenant-Scoped)
 ALTER TABLE invitations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE invitations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_invitations_tenant_isolation ON invitations;
 CREATE POLICY p_invitations_tenant_isolation ON invitations
   FOR ALL
-  USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  )
-  WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR workspace_id = current_setting('app.current_workspace_id', true)
-  );
+  USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''))
+  WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), ''));
 
--- 14. Sessions
+-- 14. Sessions (Tenant-Scoped via owning user's workspace)
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_sessions_tenant_isolation ON sessions;
 CREATE POLICY p_sessions_tenant_isolation ON sessions
   FOR ALL
   USING (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR user_id IN (SELECT id FROM users WHERE workspace_id = current_setting('app.current_workspace_id', true))
+    user_id IN (
+      SELECT id FROM users
+      WHERE workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')
+    )
   )
   WITH CHECK (
-    NULLIF(current_setting('app.current_workspace_id', true), '') IS NULL
-    OR user_id IN (SELECT id FROM users WHERE workspace_id = current_setting('app.current_workspace_id', true))
+    user_id IN (
+      SELECT id FROM users
+      WHERE workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')
+    )
   );
+
+-- 15. Webhook quarantine (Global System Table — explicitly gated by app.system_scope)
+ALTER TABLE webhook_quarantine ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webhook_quarantine FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_webhook_quarantine_system_scope ON webhook_quarantine;
+CREATE POLICY p_webhook_quarantine_system_scope ON webhook_quarantine
+  FOR ALL
+  USING (current_setting('app.system_scope', true) = 'webhook_quarantine')
+  WITH CHECK (current_setting('app.system_scope', true) = 'webhook_quarantine');
+
+-- 16. Schema migrations (Global System Table — read-only for runtime role)
+ALTER TABLE schema_migrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE schema_migrations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS p_schema_migrations_read_only ON schema_migrations;
+CREATE POLICY p_schema_migrations_read_only ON schema_migrations
+  FOR SELECT
+  USING (true);
+
+-- ============================================================================
+-- P12.3 NARROW SECURITY DEFINER SYSTEM LOOKUP FUNCTIONS
+-- Used ONLY for legitimate pre-tenant / cross-tenant system resolution
+-- (authentication, session token verification, invitation workspace lookup,
+-- webhook routing/ambiguity detection, and worker queue workspace discovery).
+-- All functions pin search_path = public, pg_temp and expose minimal columns.
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION sys_count_users()
+RETURNS INTEGER
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT COUNT(*)::INTEGER FROM public.users;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_list_workspace_ids()
+RETURNS TABLE(id TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT w.id FROM public.workspaces w ORDER BY w.id ASC;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_workspace_exists(p_workspace_id TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT EXISTS(SELECT 1 FROM public.workspaces w WHERE w.id = p_workspace_id);
+$$;
+
+CREATE OR REPLACE FUNCTION sys_authenticate_user_lookup(p_email TEXT)
+RETURNS TABLE(
+  id TEXT,
+  email TEXT,
+  name TEXT,
+  role TEXT,
+  workspace_id TEXT,
+  password_hash TEXT,
+  created_at TIMESTAMPTZ
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.password_hash, u.created_at
+  FROM public.users u
+  WHERE u.email = LOWER(TRIM(p_email))
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_validate_session_lookup(p_token_hash TEXT)
+RETURNS TABLE(
+  id TEXT,
+  email TEXT,
+  name TEXT,
+  role TEXT,
+  workspace_id TEXT,
+  created_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.created_at, s.expires_at, s.revoked_at
+  FROM public.sessions s
+  JOIN public.users u ON u.id = s.user_id
+  WHERE s.token_hash = p_token_hash
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_invitation_workspace(p_token_hash TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT i.workspace_id
+  FROM public.invitations i
+  WHERE i.token_hash = p_token_hash
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_user_workspace(p_user_id TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT u.workspace_id
+  FROM public.users u
+  WHERE u.id = p_user_id
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_session_workspace(p_token_hash TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT u.workspace_id
+  FROM public.sessions s
+  JOIN public.users u ON u.id = s.user_id
+  WHERE s.token_hash = p_token_hash
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_channel_binding(p_channel TEXT, p_external_id TEXT)
+RETURNS TABLE(workspace_id TEXT, client_id TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT cb.workspace_id, cb.client_id
+  FROM public.channel_bindings cb
+  WHERE cb.channel = p_channel AND cb.external_id = p_external_id;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_delivery_workspaces(p_channel TEXT, p_external_message_id TEXT)
+RETURNS TABLE(workspace_id TEXT)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT DISTINCT md.workspace_id
+  FROM public.message_deliveries md
+  WHERE md.channel = p_channel AND md.external_message_id = p_external_message_id;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_peek_next_due_event_workspace(p_now TIMESTAMPTZ)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT e.workspace_id
+  FROM public.events e
+  WHERE (e.status = 'pending' AND e.next_run_at <= p_now)
+     OR (e.status = 'processing' AND COALESCE(e.lease_expires_at, '-infinity'::timestamptz) <= p_now)
+  ORDER BY e.created_at ASC
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION sys_resolve_event_workspace(p_event_id TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT e.workspace_id
+  FROM public.events e
+  WHERE e.id = p_event_id
+  LIMIT 1;
+$$;
+
+-- Revoke public execute on all SECURITY DEFINER functions
+REVOKE ALL ON FUNCTION sys_count_users() FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_list_workspace_ids() FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_workspace_exists(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_authenticate_user_lookup(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_validate_session_lookup(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_invitation_workspace(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_user_workspace(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_session_workspace(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_channel_binding(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_delivery_workspaces(TEXT, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_peek_next_due_event_workspace(TIMESTAMPTZ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sys_resolve_event_workspace(TEXT) FROM PUBLIC;
+
+-- Grant minimal runtime privileges to bos_app_runtime when provisioned
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bos_app_runtime') THEN
+    REVOKE ALL ON SCHEMA public FROM bos_app_runtime;
+    GRANT USAGE ON SCHEMA public TO bos_app_runtime;
+
+    REVOKE ALL ON ALL TABLES IN SCHEMA public FROM bos_app_runtime;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON
+      workspaces,
+      backups,
+      company_memory,
+      events,
+      workflow_runs,
+      approvals,
+      idempotency_keys,
+      provider_webhooks,
+      channel_bindings,
+      message_deliveries,
+      users,
+      invitations,
+      sessions
+    TO bos_app_runtime;
+
+    -- Append-only audit table: SELECT & INSERT only
+    GRANT SELECT, INSERT ON immutable_audit TO bos_app_runtime;
+
+    -- System tables: strict scoped access
+    GRANT SELECT, INSERT ON webhook_quarantine TO bos_app_runtime;
+    GRANT SELECT ON schema_migrations TO bos_app_runtime;
+
+    -- Narrow SECURITY DEFINER system lookup functions
+    GRANT EXECUTE ON FUNCTION sys_count_users() TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_list_workspace_ids() TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_workspace_exists(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_authenticate_user_lookup(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_validate_session_lookup(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_invitation_workspace(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_user_workspace(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_session_workspace(TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_channel_binding(TEXT, TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_delivery_workspaces(TEXT, TEXT) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_peek_next_due_event_workspace(TIMESTAMPTZ) TO bos_app_runtime;
+    GRANT EXECUTE ON FUNCTION sys_resolve_event_workspace(TEXT) TO bos_app_runtime;
+  END IF;
+END
+$$;
+
+INSERT INTO schema_migrations (version, name)
+VALUES (2, 'production_postgres_multitenant_v2'),
+       (3, 'p11_tenant_webhooks_quarantine_single_owner_v3'),
+       (4, 'p12_postgres_row_level_security_rls_v4'),
+       (5, 'p12_3_fail_closed_rls_and_runtime_roles_v5')
+ON CONFLICT (version) DO NOTHING;

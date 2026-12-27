@@ -5,15 +5,19 @@ services:
     image: postgres:15-alpine
     container_name: business-os-postgres-rls-test
     environment:
-      POSTGRES_USER: test_user
-      POSTGRES_PASSWORD: test_password
+      # Migration / schema owner role (initializes roles + schema + RLS policies)
+      POSTGRES_USER: bos_migrator
+      POSTGRES_PASSWORD: migrator_test_password
       POSTGRES_DB: business_os_test
     ports:
       - '5432:5432'
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U test_user -d business_os_test']
+      test: ['CMD-SHELL', 'pg_isready -U bos_migrator -d business_os_test']
       interval: 2s
       timeout: 5s
       retries: 15
     volumes:
-      - ./server/database/postgresSchema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      # 01 provisions least-privilege non-superuser role `bos_app_runtime` (NOSUPERUSER NOBYPASSRLS)
+      - ./server/database/postgresRoles.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
+      # 02 creates all tables, fail-closed RLS policies, SECURITY DEFINER lookups, and grants to bos_app_runtime
+      - ./server/database/postgresSchema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro

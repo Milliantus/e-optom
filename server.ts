@@ -512,6 +512,8 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
       status: dbOk ? 'healthy' : 'degraded',
       storageMode: storageEnv.mode,
       executionEngineMode: engine.mode,
+      rlsEnforced: dbHealth.rlsSecurity ? dbHealth.rlsSecurity.enforced : null,
+      ...(dbHealth.rlsSecurity?.warning ? { rlsSecurityWarning: dbHealth.rlsSecurity.warning } : {}),
       serverTime: new Date().toISOString(),
     });
   });
@@ -636,7 +638,7 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
     }
 
     loginLimiter.reset(limiterKey);
-    const token = await db.createSession(user.id);
+    const token = await db.createSession(user.id, user.workspaceId);
     await db.appendAudit({
       workspaceId: user.workspaceId,
       actorType: 'user',
@@ -666,7 +668,7 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
     }
     try {
       const user = await db.acceptInvitation({ inviteToken, name, password });
-      const token = await db.createSession(user.id);
+      const token = await db.createSession(user.id, user.workspaceId);
       await db.appendAudit({
         workspaceId: user.workspaceId,
         actorType: 'user',
@@ -841,13 +843,21 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
     }
 
     const eventId = safeString(req.body?.eventId, 120);
-    if (!eventId) {
-      res.status(400).json({ error: 'Отсутствует eventId в теле задачи воркера.' });
+    const workspaceId = safeString(req.body?.workspaceId, 120);
+    if (!eventId || !workspaceId) {
+      res.status(400).json({
+        error: 'Отсутствует обязательный eventId или workspaceId в теле задачи воркера.',
+        code: 'MISSING_WORKER_TENANT_CONTEXT',
+      });
       return;
     }
-    const evt = db.getEventById ? await db.getEventById(eventId) : null;
+    const evt = db.getEventById ? await db.getEventById(eventId, workspaceId) : null;
     if (!evt) {
-      res.status(404).json({ error: `Событие "${eventId}" не найдено.` });
+      res.status(404).json({ error: `Событие "${eventId}" не найдено в указанной рабочей области.` });
+      return;
+    }
+    if (evt.workspaceId !== workspaceId) {
+      res.status(403).json({ error: 'Конфликт tenant-контекста события.', code: 'TENANT_MISMATCH' });
       return;
     }
     if (evt.status === 'completed') {
@@ -855,8 +865,8 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
       return;
     }
     await worker.processEvent(evt);
-    const updated = db.getEventById ? await db.getEventById(eventId) : null;
-    res.json({ ok: true, eventId: evt.id, status: updated?.status ?? 'processed' });
+    const updated = db.getEventById ? await db.getEventById(eventId, workspaceId) : null;
+    res.json({ ok: true, eventId: evt.id, workspaceId: evt.workspaceId, status: updated?.status ?? 'processed' });
   });
 
   // ===== AUTHENTICATED SESSION ROUTES (Reject spoofing headers/query/body across all protected routes) =====
@@ -865,7 +875,8 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
   });
 
   app.post('/api/auth/logout', auth, rejectIdentitySpoofing, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.authToken) await db.deleteSession(req.authToken);
+    const user = getVerifiedUser(req);
+    if (req.authToken) await db.deleteSession(req.authToken, user.workspaceId);
     res.json({ ok: true });
   });
 
@@ -931,7 +942,7 @@ export function createApp(options?: { db?: CompanyStorage; worker?: EventWorker 
       res.status(404).json({ error: 'Пользователь не найден в вашей рабочей области.' });
       return;
     }
-    const revokedCount = await db.revokeUserSessions(targetId);
+    const revokedCount = await db.revokeUserSessions(targetId, actor.workspaceId);
     await db.appendAudit({
       workspaceId: actor.workspaceId,
       actorType: 'user',

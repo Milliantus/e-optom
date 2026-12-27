@@ -443,26 +443,29 @@ export class EventWorker {
 
   private async recoverOnBoot(): Promise<void> {
     try {
-      const recoveredEvents = await this.db.recoverStuckEvents();
+      await this.db.recoverStuckEvents();
       const staleApprovalCutoff = new Date(Date.now() - 5 * 60_000).toISOString();
-      const recoveredApprovals = await this.db.recoverStuckExecutingApprovals(staleApprovalCutoff);
-      if (recoveredEvents > 0 || recoveredApprovals > 0) {
-        await this.db.appendAudit({
-          workspaceId: DEFAULT_WORKSPACE_ID,
-          actorType: 'worker',
-          actorId: this.workerId,
-          initiatingEvent: 'server_restart_recovery',
-          targetModule: 'company',
-          targetEntityId: null,
-          operation: 'recover_stuck_state',
-          permissionLevel: 'system',
-          permissionDecision: 'auto',
-          approvalId: null,
-          payloadHash: null,
-          status: 'ok',
-          resultSummary: `После перезапуска восстановлено событий: ${recoveredEvents}; переведено в ручное восстановление застрявших одобрений: ${recoveredApprovals}.`,
-          errorMessage: null,
-        });
+      const workspaceIds = await this.db.listActiveWorkspaceIds();
+      for (const wsId of workspaceIds) {
+        const recoveredApprovals = await this.db.recoverStuckExecutingApprovals(staleApprovalCutoff, wsId);
+        if (recoveredApprovals > 0) {
+          await this.db.appendAudit({
+            workspaceId: wsId,
+            actorType: 'worker',
+            actorId: this.workerId,
+            initiatingEvent: 'server_restart_recovery',
+            targetModule: 'company',
+            targetEntityId: null,
+            operation: 'recover_stuck_state',
+            permissionLevel: 'system',
+            permissionDecision: 'auto',
+            approvalId: null,
+            payloadHash: null,
+            status: 'ok',
+            resultSummary: `После перезапуска переведено в ручное восстановление застрявших одобрений: ${recoveredApprovals}.`,
+            errorMessage: null,
+          });
+        }
       }
     } catch {
       // Avoid crashing background timer on boot recovery race
@@ -495,10 +498,14 @@ export class EventWorker {
   }
 
   async runScheduledScan(
-    workspaceId = DEFAULT_WORKSPACE_ID,
+    workspaceId: string,
     referenceDateIso?: string,
   ): Promise<{ enqueued: number; deduplicated: number }> {
-    const snap = await this.db.getWorkspace(workspaceId);
+    const wsId = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+    if (!wsId) {
+      throw new Error('Invalid workspaceId: runScheduledScan requires an explicit non-empty workspaceId.');
+    }
+    const snap = await this.db.getWorkspace(wsId);
     const alerts = detectCompanyAlerts(snap.state, referenceDateIso);
     const dayKey = (referenceDateIso ?? new Date().toISOString()).slice(0, 10);
     let enqueued = 0;
@@ -519,8 +526,8 @@ export class EventWorker {
                   : 'new_message';
 
       const res = await this.db.enqueueEvent({
-        workspaceId,
-        idempotencyKey: `scan:${workspaceId}:${dayKey}:${type}:${alert.entityId ?? alert.id}`,
+        workspaceId: wsId,
+        idempotencyKey: `scan:${wsId}:${dayKey}:${type}:${alert.entityId ?? alert.id}`,
         type,
         severity: alert.severity,
         title: alert.title,
@@ -593,8 +600,12 @@ export class EventWorker {
   }
 
   async processEvent(event: PersistentEventRecord, options?: { forceDeterministic?: boolean }): Promise<void> {
+    const wsId = typeof event?.workspaceId === 'string' ? event.workspaceId.trim() : '';
+    if (!wsId) {
+      throw new Error('Invalid workspaceId: EventWorker.processEvent requires a non-empty event.workspaceId.');
+    }
     const startedAt = new Date().toISOString();
-    const snap = await this.db.getWorkspace(event.workspaceId);
+    const snap = await this.db.getWorkspace(wsId);
     const ws = snap.state;
     const matchedRules = ws.ai.workflowRules.filter(
       (r) => r.enabled && r.trigger === event.type,
@@ -603,7 +614,7 @@ export class EventWorker {
     try {
       if (matchedRules.length === 0) {
         await this.db.recordWorkflowRun({
-          workspaceId: event.workspaceId,
+          workspaceId: wsId,
           eventId: event.id,
           ruleId: 'none',
           ruleName: 'Нет активных правил',
@@ -616,7 +627,7 @@ export class EventWorker {
           startedAt,
           completedAt: new Date().toISOString(),
         });
-        await this.db.completeEvent(event.id);
+        await this.db.completeEvent(event.id, wsId);
         this.processedThisBoot += 1;
         return;
       }
@@ -752,14 +763,14 @@ export class EventWorker {
         }
       }
 
-      await this.db.completeEvent(event.id);
+      await this.db.completeEvent(event.id, wsId);
       this.processedThisBoot += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Сбой обработки события в воркере.';
-      const nextStatus = await this.db.failEvent(event.id, msg);
+      const nextStatus = await this.db.failEvent(event.id, msg, wsId);
       this.failedThisBoot += 1;
       await this.db.appendAudit({
-        workspaceId: event.workspaceId,
+        workspaceId: wsId,
         actorType: 'worker',
         actorId: this.workerId,
         initiatingEvent: `event:${event.id}`,

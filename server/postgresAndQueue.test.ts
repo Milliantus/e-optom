@@ -47,6 +47,8 @@ class RelationalMockPostgresPool implements PgPoolLike {
   tables = new Map<string, Array<Record<string, unknown>>>();
   snapshot: Map<string, Array<Record<string, unknown>>> | null = null;
   inTx = false;
+  activeTenantId: string | null = null;
+  activeSystemScope: string | null = null;
   poolEnded = false;
   failNextSelect1 = false;
   failOnSqlMatch: string | null = null;
@@ -98,11 +100,15 @@ class RelationalMockPostgresPool implements PgPoolLike {
     if (norm === 'BEGIN') {
       this.snapshot = this.cloneTables();
       this.inTx = true;
+      this.activeTenantId = null;
+      this.activeSystemScope = null;
       return { rows: [], rowCount: 0 };
     }
     if (norm === 'COMMIT') {
       this.snapshot = null;
       this.inTx = false;
+      this.activeTenantId = null;
+      this.activeSystemScope = null;
       return { rows: [], rowCount: 0 };
     }
     if (norm === 'ROLLBACK') {
@@ -111,7 +117,30 @@ class RelationalMockPostgresPool implements PgPoolLike {
       }
       this.snapshot = null;
       this.inTx = false;
+      this.activeTenantId = null;
+      this.activeSystemScope = null;
       return { rows: [], rowCount: 0 };
+    }
+    if (norm.includes("set_config('app.current_workspace_id'")) {
+      this.activeTenantId = typeof params[0] === 'string' && params[0].trim() ? params[0] : null;
+      return { rows: [{ set_config: this.activeTenantId } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes("set_config('app.system_scope'")) {
+      this.activeSystemScope = typeof params[0] === 'string' && params[0].trim() ? params[0] : null;
+      return { rows: [{ set_config: this.activeSystemScope } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('FROM pg_roles')) {
+      return {
+        rows: [
+          {
+            current_user: 'bos_app_runtime',
+            rolsuper: false,
+            rolbypassrls: false,
+            owned_tables_count: '0',
+          } as unknown as R,
+        ],
+        rowCount: 1,
+      };
     }
     if (norm.startsWith('SELECT 1')) {
       if (this.failNextSelect1) {
@@ -125,6 +154,77 @@ class RelationalMockPostgresPool implements PgPoolLike {
     }
     if (norm.includes('CREATE TABLE IF NOT EXISTS') || norm.includes('DO $$')) {
       return { rows: [], rowCount: 0 };
+    }
+
+    // Narrow SECURITY DEFINER system lookup functions
+    if (norm.includes('sys_count_users()')) {
+      return { rows: [{ cnt: this.rowsOf('users').length } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_workspace_exists($1)')) {
+      const exists = this.rowsOf('workspaces').some((w) => w.id === params[0]);
+      return { rows: [{ exists } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_list_workspace_ids()')) {
+      const ids = this.rowsOf('workspaces')
+        .map((w) => ({ id: String(w.id) }))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return { rows: ids as unknown as R[], rowCount: ids.length };
+    }
+    if (norm.includes('sys_authenticate_user_lookup($1)')) {
+      const email = String(params[0] ?? '').trim().toLowerCase();
+      const u = this.rowsOf('users').find((r) => String(r.email).toLowerCase() === email);
+      return { rows: u ? [structuredClone(u) as unknown as R] : [], rowCount: u ? 1 : 0 };
+    }
+    if (norm.includes('sys_validate_session_lookup($1)')) {
+      const s = this.rowsOf('sessions').find((r) => r.token_hash === params[0]);
+      if (!s) return { rows: [], rowCount: 0 };
+      const u = this.rowsOf('users').find((r) => r.id === s.user_id);
+      if (!u) return { rows: [], rowCount: 0 };
+      return {
+        rows: [{ ...structuredClone(u), expires_at: s.expires_at, revoked_at: s.revoked_at } as unknown as R],
+        rowCount: 1,
+      };
+    }
+    if (norm.includes('sys_resolve_invitation_workspace($1)')) {
+      const inv = this.rowsOf('invitations').find((r) => r.token_hash === params[0]);
+      return { rows: [{ workspace_id: inv ? String(inv.workspace_id) : null } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_resolve_user_workspace($1)')) {
+      const u = this.rowsOf('users').find((r) => r.id === params[0]);
+      return { rows: [{ workspace_id: u ? String(u.workspace_id) : null } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_resolve_session_workspace($1)')) {
+      const s = this.rowsOf('sessions').find((r) => r.token_hash === params[0]);
+      const u = s ? this.rowsOf('users').find((r) => r.id === s.user_id) : null;
+      return { rows: [{ workspace_id: u ? String(u.workspace_id) : null } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_resolve_channel_binding($1, $2)')) {
+      const matches = this.rowsOf('channel_bindings')
+        .filter((r) => r.channel === params[0] && r.external_id === params[1])
+        .map((r) => ({ workspace_id: r.workspace_id, client_id: r.client_id }));
+      return { rows: matches as unknown as R[], rowCount: matches.length };
+    }
+    if (norm.includes('sys_resolve_delivery_workspaces($1, $2)')) {
+      const matches = this.rowsOf('message_deliveries').filter(
+        (r) => r.channel === params[0] && r.external_message_id === params[1],
+      );
+      const uniqueWs = [...new Set(matches.map((m) => String(m.workspace_id)))].map((ws) => ({ workspace_id: ws }));
+      return { rows: uniqueWs as unknown as R[], rowCount: uniqueWs.length };
+    }
+    if (norm.includes('sys_peek_next_due_event_workspace($1)')) {
+      const nowIso = String(params[0]);
+      const cand = this.rowsOf('events')
+        .filter(
+          (r) =>
+            (r.status === 'pending' && String(r.next_run_at) <= nowIso) ||
+            (r.status === 'processing' && (!r.lease_expires_at || String(r.lease_expires_at) <= nowIso)),
+        )
+        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0];
+      return { rows: [{ workspace_id: cand ? String(cand.workspace_id) : null } as unknown as R], rowCount: 1 };
+    }
+    if (norm.includes('sys_resolve_event_workspace($1)')) {
+      const e = this.rowsOf('events').find((r) => r.id === params[0]);
+      return { rows: [{ workspace_id: e ? String(e.workspace_id) : null } as unknown as R], rowCount: 1 };
     }
 
     // COUNT(*) FROM <table>
@@ -304,10 +404,14 @@ class RelationalMockPostgresPool implements PgPoolLike {
       rows = rows.filter((r) => r.id === params[0] && r.workspace_id === params[1]);
     } else if (norm.includes('WHERE id = $1')) {
       rows = rows.filter((r) => r.id === params[0]);
+    } else if (norm.includes('WHERE idempotency_key = $1 AND workspace_id = $2')) {
+      rows = rows.filter((r) => r.idempotency_key === params[0] && r.workspace_id === params[1]);
     } else if (norm.includes('WHERE idempotency_key = $1')) {
       rows = rows.filter((r) => r.idempotency_key === params[0]);
     } else if (norm.includes('WHERE email = $1')) {
       rows = rows.filter((r) => r.email === params[0]);
+    } else if (norm.includes('WHERE token_hash = $1 AND workspace_id = $2')) {
+      rows = rows.filter((r) => r.token_hash === params[0] && r.workspace_id === params[1]);
     } else if (norm.includes('WHERE token_hash = $1')) {
       rows = rows.filter((r) => r.token_hash === params[0]);
     } else if (norm.includes('WHERE key = $1 AND workspace_id = $2')) {
@@ -332,13 +436,14 @@ class RelationalMockPostgresPool implements PgPoolLike {
 
   private execUpdate<R>(norm: string, params: unknown[]): PgQueryResult<R> {
     if (norm.startsWith('WITH candidate AS')) {
-      const [nowIso, leaseOwner, leaseExpires] = params as [string, string, string];
+      const [nowIso, leaseOwner, leaseExpires, targetWs] = params as [string, string, string, string | undefined];
       const rows = this.rowsOf('events');
       const cand = rows
         .filter(
           (r) =>
-            (r.status === 'pending' && String(r.next_run_at) <= nowIso) ||
-            (r.status === 'processing' && (!r.lease_expires_at || String(r.lease_expires_at) <= nowIso)),
+            (!targetWs || r.workspace_id === targetWs) &&
+            ((r.status === 'pending' && String(r.next_run_at) <= nowIso) ||
+              (r.status === 'processing' && (!r.lease_expires_at || String(r.lease_expires_at) <= nowIso))),
         )
         .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))[0];
       if (!cand) return { rows: [], rowCount: 0 };

@@ -41,7 +41,12 @@ import {
   type WorkspaceSnapshot,
 } from '../db.ts';
 import type { PostgresPoolConfig } from './postgresConfig.ts';
-import type { BackupMetadata, CompanyStorage, StorageHealthReport } from './storage.ts';
+import type {
+  BackupMetadata,
+  CompanyStorage,
+  RuntimeRoleSecurityReport,
+  StorageHealthReport,
+} from './storage.ts';
 
 export interface PgQueryResult<R = Record<string, unknown>> {
   rows: R[];
@@ -57,6 +62,35 @@ export interface PgPoolLike {
   query<R = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<PgQueryResult<R>>;
   connect(): Promise<PgClientLike>;
   end(): Promise<void>;
+}
+
+export class InvalidTenantContextError extends Error {
+  readonly code = 'INVALID_TENANT_CONTEXT';
+  constructor(message = 'Missing or invalid workspaceId for tenant-scoped database transaction.') {
+    super(message);
+    this.name = 'InvalidTenantContextError';
+  }
+}
+
+export class RlsBypassMisconfigurationError extends Error {
+  readonly code = 'CRITICAL_RLS_BYPASS_MISCONFIGURATION';
+  constructor(message: string) {
+    super(message);
+    this.name = 'RlsBypassMisconfigurationError';
+  }
+}
+
+export function assertValidWorkspaceId(workspaceId: unknown): string {
+  if (typeof workspaceId !== 'string') {
+    throw new InvalidTenantContextError('Missing workspaceId: tenant-scoped query requires a non-empty workspaceId.');
+  }
+  const trimmed = workspaceId.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw new InvalidTenantContextError(
+      'Invalid workspaceId: tenant-scoped query requires a non-empty workspaceId (1..128 chars).',
+    );
+  }
+  return trimmed;
 }
 
 function parseJsonCol<T>(val: unknown): T {
@@ -94,30 +128,143 @@ export class PostgresCompanyStorage implements CompanyStorage {
   private readonly pool: PgPoolLike;
   private readonly schemaPath: string;
   private readonly displayTarget: string;
+  private readonly isInjectedPool: boolean;
+  private readonly autoApplySchema?: boolean;
 
-  constructor(options: { pool?: PgPoolLike; config?: PostgresPoolConfig; schemaPath?: string }) {
+  constructor(options: {
+    pool?: PgPoolLike;
+    config?: PostgresPoolConfig;
+    schemaPath?: string;
+    autoApplySchema?: boolean;
+  }) {
     if (options.pool) {
       this.pool = options.pool;
       this.displayTarget = 'postgresql://pool';
+      this.isInjectedPool = true;
     } else if (options.config) {
       this.pool = new Pool(options.config) as unknown as PgPoolLike;
       const host = options.config.host ?? 'connection-string';
       const db = options.config.database ?? 'cloudsql';
       this.displayTarget = `postgresql://${host}/${db}`;
+      this.isInjectedPool = false;
     } else {
       throw new Error('PostgresCompanyStorage requires either pool or config.');
     }
     this.schemaPath =
       options.schemaPath ?? path.resolve(process.cwd(), 'server', 'database', 'postgresSchema.sql');
+    this.autoApplySchema = options.autoApplySchema;
+  }
+
+  /**
+   * Inspects PostgreSQL pg_roles & pg_tables to verify the active runtime DB role
+   * does NOT have SUPERUSER or BYPASSRLS privileges and does NOT own protected tenant tables.
+   */
+  async verifyRuntimeRoleSecurity(): Promise<RuntimeRoleSecurityReport> {
+    const res = await this.pool.query<{
+      current_user?: string;
+      rolsuper?: boolean;
+      rolbypassrls?: boolean;
+      owned_tables_count?: string | number;
+    }>(
+      `SELECT
+         current_user AS current_user,
+         r.rolsuper AS rolsuper,
+         r.rolbypassrls AS rolbypassrls,
+         (
+           SELECT COUNT(*)::text
+           FROM pg_tables
+           WHERE schemaname = 'public'
+             AND tableowner = current_user
+             AND tablename IN ('workspaces', 'backups', 'events', 'users', 'approvals', 'immutable_audit')
+         ) AS owned_tables_count
+       FROM pg_roles r
+       WHERE r.rolname = current_user`,
+    );
+
+    const row = res.rows[0];
+    if (!row) {
+      return {
+        roleName: 'unknown',
+        isSuperuser: false,
+        hasBypassRls: false,
+        ownsProtectedTables: false,
+        enforced: false,
+        warning: 'Unable to verify PostgreSQL runtime role privileges via pg_roles.',
+      };
+    }
+
+    const roleName = String(row.current_user ?? 'unknown');
+    const isSuperuser = Boolean(row.rolsuper);
+    const hasBypassRls = Boolean(row.rolbypassrls);
+    const ownsProtectedTables = Number(row.owned_tables_count ?? 0) > 0;
+    const enforced = !isSuperuser && !hasBypassRls;
+
+    const warnings: string[] = [];
+    if (isSuperuser) warnings.push(`Role "${roleName}" has SUPERUSER (bypasses PostgreSQL RLS).`);
+    if (hasBypassRls) warnings.push(`Role "${roleName}" has BYPASSRLS (bypasses PostgreSQL RLS).`);
+    if (ownsProtectedTables) {
+      warnings.push(
+        `Role "${roleName}" owns protected tenant tables; use a separate least-privilege runtime role (bos_app_runtime) in production.`,
+      );
+    }
+
+    return {
+      roleName,
+      isSuperuser,
+      hasBypassRls,
+      ownsProtectedTables,
+      enforced,
+      ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}),
+    };
+  }
+
+  private assertProductionRoleSafety(roleSec: RuntimeRoleSecurityReport): void {
+    const isProd = process.env.NODE_ENV === 'production';
+    if (!isProd) return;
+
+    if (roleSec.isSuperuser || roleSec.hasBypassRls) {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Production runtime PostgreSQL role "${roleSec.roleName}" has ${[
+          roleSec.isSuperuser ? 'SUPERUSER' : null,
+          roleSec.hasBypassRls ? 'BYPASSRLS' : null,
+        ]
+          .filter(Boolean)
+          .join(' & ')}. PostgreSQL Row Level Security would be bypassed. Connect with a NOSUPERUSER NOBYPASSRLS runtime role (e.g. bos_app_runtime).`,
+      );
+    }
+
+    if (roleSec.ownsProtectedTables && process.env.ALLOW_SCHEMA_OWNER_RUNTIME_ROLE !== 'true') {
+      throw new RlsBypassMisconfigurationError(
+        `CRITICAL_RLS_BYPASS_MISCONFIGURATION: Production runtime PostgreSQL role "${roleSec.roleName}" owns protected tenant tables. Use separate migration and runtime roles (bos_app_runtime).`,
+      );
+    }
   }
 
   async init(): Promise<void> {
-    // Verify real connectivity first, then execute schema DDL safely
+    // 1. Verify real connectivity
     await this.pool.query('SELECT 1 AS ok');
-    if (fs.existsSync(this.schemaPath)) {
+
+    // 2. Verify runtime role cannot bypass RLS in production (fail closed before any data ops)
+    const roleSec = await this.verifyRuntimeRoleSecurity();
+    this.assertProductionRoleSafety(roleSec);
+
+    if (roleSec.warning && process.env.NODE_ENV !== 'production') {
+      console.warn(`[POSTGRES_RLS_WARNING] ${roleSec.warning}`);
+    }
+
+    // 3. Apply schema DDL only when running with migration/owner privileges or explicit opt-in
+    //    (least-privilege bos_app_runtime cannot and must not run DDL in production).
+    const shouldApplySchema =
+      this.autoApplySchema ??
+      (process.env.PG_APPLY_SCHEMA_ON_BOOT === 'true' ||
+        (process.env.NODE_ENV !== 'production' &&
+          (roleSec.isSuperuser || roleSec.ownsProtectedTables || this.isInjectedPool)));
+
+    if (shouldApplySchema && fs.existsSync(this.schemaPath)) {
       const sql = fs.readFileSync(this.schemaPath, 'utf8');
       await this.pool.query(sql);
     }
+
     await this.ensureWorkspace(DEFAULT_WORKSPACE_ID, 'Основная компания', true);
   }
 
@@ -125,10 +272,18 @@ export class PostgresCompanyStorage implements CompanyStorage {
     await this.pool.end();
   }
 
-  private async withTx<T>(fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+  /**
+   * Executes a database transaction with strict PostgreSQL Row Level Security (RLS) tenant context.
+   * Rejects empty/missing workspaceId (fail-closed).
+   * Runs: SELECT set_config('app.current_workspace_id', $1, true);
+   * is_local = true guarantees automatic reset on COMMIT or ROLLBACK, preventing pool crosstalk.
+   */
+  async withTenantTx<T>(workspaceId: string, fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+    const validWsId = assertValidWorkspaceId(workspaceId);
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query("SELECT set_config('app.current_workspace_id', $1, true)", [validWsId]);
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
@@ -145,16 +300,17 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   /**
-   * Executes a database transaction with PostgreSQL Row Level Security (RLS) tenant context.
-   * Runs: SELECT set_config('app.current_workspace_id', $1, true);
-   * The parameter is_local = true ensures the setting automatically reverts on COMMIT or ROLLBACK,
-   * completely preventing connection pooling crosstalk or residual workspace context leaks.
+   * Executes a database transaction with explicit system scope (e.g. 'webhook_quarantine')
+   * for non-tenant system tables protected by strict system-scope RLS.
    */
-  async withTenantTx<T>(workspaceId: string, fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+  async withSystemTx<T>(
+    scope: 'webhook_quarantine',
+    fn: (client: PgClientLike) => Promise<T>,
+  ): Promise<T> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query("SELECT set_config('app.current_workspace_id', $1, true)", [workspaceId]);
+      await client.query("SELECT set_config('app.system_scope', $1, true)", [scope]);
       const result = await fn(client);
       await client.query('COMMIT');
       return result;
@@ -173,20 +329,47 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async checkHealth(): Promise<StorageHealthReport> {
     try {
       await this.pool.query('SELECT 1 AS ok');
-      const ws = await this.pool.query<{ version: number }>(
-        'SELECT version FROM workspaces WHERE id = $1',
-        [DEFAULT_WORKSPACE_ID],
-      );
-      const bkp = await this.pool.query<{ cnt: string }>(
-        'SELECT COUNT(*)::text AS cnt FROM backups WHERE workspace_id = $1',
-        [DEFAULT_WORKSPACE_ID],
-      );
+      const roleSec = await this.verifyRuntimeRoleSecurity();
+      const isProd = process.env.NODE_ENV === 'production';
+      const roleBlockedInProd =
+        isProd &&
+        (!roleSec.enforced ||
+          (roleSec.ownsProtectedTables && process.env.ALLOW_SCHEMA_OWNER_RUNTIME_ROLE !== 'true'));
+
+      const { version, backupsCount } = await this.withTenantTx(DEFAULT_WORKSPACE_ID, async (client) => {
+        const ws = await client.query<{ version: number }>(
+          'SELECT version FROM workspaces WHERE id = $1',
+          [DEFAULT_WORKSPACE_ID],
+        );
+        const bkp = await client.query<{ cnt: string }>(
+          'SELECT COUNT(*)::text AS cnt FROM backups WHERE workspace_id = $1',
+          [DEFAULT_WORKSPACE_ID],
+        );
+        return {
+          version: Number(ws.rows[0]?.version ?? 0),
+          backupsCount: Number(bkp.rows[0]?.cnt ?? 0),
+        };
+      });
+
+      if (roleBlockedInProd) {
+        return {
+          ok: false,
+          provider: 'Cloud SQL PostgreSQL (pg)',
+          path: this.displayTarget,
+          version,
+          backupsCount,
+          rlsSecurity: roleSec,
+          error: `CRITICAL_RLS_BYPASS_MISCONFIGURATION: ${roleSec.warning ?? 'Runtime role bypasses RLS.'}`,
+        };
+      }
+
       return {
         ok: true,
         provider: 'Cloud SQL PostgreSQL (pg)',
         path: this.displayTarget,
-        version: Number(ws.rows[0]?.version ?? 0),
-        backupsCount: Number(bkp.rows[0]?.cnt ?? 0),
+        version,
+        backupsCount,
+        rlsSecurity: roleSec,
       };
     } catch (err) {
       return {
@@ -200,53 +383,108 @@ export class PostgresCompanyStorage implements CompanyStorage {
     }
   }
 
+  // ===== Narrow Pre-Tenant System Lookups (SECURITY DEFINER functions) =====
+
   async workspaceExists(workspaceId: string): Promise<boolean> {
-    const res = await this.pool.query('SELECT 1 FROM workspaces WHERE id = $1', [workspaceId]);
-    return res.rows.length > 0;
+    const validWsId = workspaceId?.trim();
+    if (!validWsId) return false;
+    const res = await this.pool.query<{ exists: boolean }>(
+      'SELECT sys_workspace_exists($1) AS exists',
+      [validWsId],
+    );
+    return Boolean(res.rows[0]?.exists);
   }
 
   async listActiveWorkspaceIds(): Promise<string[]> {
-    const res = await this.pool.query<{ id: string }>('SELECT id FROM workspaces ORDER BY id ASC');
+    const res = await this.pool.query<{ id: string }>('SELECT id FROM sys_list_workspace_ids()');
     return res.rows.map((r) => String(r.id));
   }
 
-  async ensureWorkspace(workspaceId: string, name = 'Основная компания', useEmptySeed = false): Promise<void> {
-    const existing = await this.pool.query('SELECT id FROM workspaces WHERE id = $1', [workspaceId]);
-    if (existing.rows.length > 0) return;
-    const state = useEmptySeed
-      ? { ...createSeedWorkspace(), deals: [], clients: [], orders: [], tasks: [], productionJobs: [] }
-      : createSeedWorkspace();
-    state.company.name = name;
-    await this.pool.query(
-      'INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES ($1, $2, 1, $3::jsonb, $4) ON CONFLICT (id) DO NOTHING',
-      [workspaceId, name.slice(0, 120), JSON.stringify(state), new Date().toISOString()],
+  private async resolveEventWorkspace(eventId: string): Promise<string | null> {
+    const res = await this.pool.query<{ workspace_id: string | null }>(
+      'SELECT sys_resolve_event_workspace($1) AS workspace_id',
+      [eventId],
     );
+    const ws = res.rows[0]?.workspace_id;
+    return typeof ws === 'string' && ws.trim() ? ws.trim() : null;
+  }
+
+  private async resolveUserWorkspace(userId: string): Promise<string | null> {
+    const res = await this.pool.query<{ workspace_id: string | null }>(
+      'SELECT sys_resolve_user_workspace($1) AS workspace_id',
+      [userId],
+    );
+    const ws = res.rows[0]?.workspace_id;
+    return typeof ws === 'string' && ws.trim() ? ws.trim() : null;
+  }
+
+  private async resolveSessionWorkspace(tokenHash: string): Promise<string | null> {
+    const res = await this.pool.query<{ workspace_id: string | null }>(
+      'SELECT sys_resolve_session_workspace($1) AS workspace_id',
+      [tokenHash],
+    );
+    const ws = res.rows[0]?.workspace_id;
+    return typeof ws === 'string' && ws.trim() ? ws.trim() : null;
+  }
+
+  private async resolveInvitationWorkspace(tokenHash: string): Promise<string | null> {
+    const res = await this.pool.query<{ workspace_id: string | null }>(
+      'SELECT sys_resolve_invitation_workspace($1) AS workspace_id',
+      [tokenHash],
+    );
+    const ws = res.rows[0]?.workspace_id;
+    return typeof ws === 'string' && ws.trim() ? ws.trim() : null;
+  }
+
+  // ===== Workspaces & Backups (Strictly Tenant-Scoped via withTenantTx) =====
+
+  async ensureWorkspace(workspaceId: string, name = 'Основная компания', useEmptySeed = false): Promise<void> {
+    const wsId = assertValidWorkspaceId(workspaceId);
+    await this.withTenantTx(wsId, async (client) => {
+      const existing = await client.query('SELECT id FROM workspaces WHERE id = $1', [wsId]);
+      if (existing.rows.length > 0) return;
+      const state = useEmptySeed
+        ? { ...createSeedWorkspace(), deals: [], clients: [], orders: [], tasks: [], productionJobs: [] }
+        : createSeedWorkspace();
+      state.company.name = name;
+      await client.query(
+        'INSERT INTO workspaces (id, name, version, state_json, updated_at) VALUES ($1, $2, 1, $3::jsonb, $4) ON CONFLICT (id) DO NOTHING',
+        [wsId, name.slice(0, 120), JSON.stringify(state), new Date().toISOString()],
+      );
+    });
   }
 
   async getWorkspace(workspaceId = DEFAULT_WORKSPACE_ID): Promise<WorkspaceSnapshot> {
-    const res = await this.pool.query<{
-      id: string;
-      version: number;
-      state_json: unknown;
-      updated_at: string;
-    }>('SELECT id, version, state_json, updated_at FROM workspaces WHERE id = $1', [workspaceId]);
-    if (res.rows.length === 0) {
-      throw new Error(`Рабочая область "${workspaceId}" не найдена.`);
-    }
-    const row = res.rows[0];
-    const parsed = parseJsonCol<WorkspaceState>(row.state_json);
-    const serverApprovals = await this.listApprovals(workspaceId);
-    parsed.version = Number(row.version);
-    parsed.ai = {
-      ...parsed.ai,
-      approvals: serverApprovals.map(toFrontendApproval),
-    };
-    return {
-      workspaceId: String(row.id),
-      version: Number(row.version),
-      state: parsed,
-      updatedAt: new Date(String(row.updated_at)).toISOString(),
-    };
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        version: number;
+        state_json: unknown;
+        updated_at: string;
+      }>('SELECT id, version, state_json, updated_at FROM workspaces WHERE id = $1', [wsId]);
+      if (res.rows.length === 0) {
+        throw new Error(`Рабочая область "${wsId}" не найдена.`);
+      }
+      const row = res.rows[0];
+      const parsed = parseJsonCol<WorkspaceState>(row.state_json);
+      const aprRows = await client.query<Record<string, unknown>>(
+        'SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200',
+        [wsId],
+      );
+      const serverApprovals = aprRows.rows.map(mapPgApprovalRow);
+      parsed.version = Number(row.version);
+      parsed.ai = {
+        ...parsed.ai,
+        approvals: serverApprovals.map(toFrontendApproval),
+      };
+      return {
+        workspaceId: String(row.id),
+        version: Number(row.version),
+        state: parsed,
+        updatedAt: new Date(String(row.updated_at)).toISOString(),
+      };
+    });
   }
 
   async saveWorkspace(
@@ -257,14 +495,15 @@ export class PostgresCompanyStorage implements CompanyStorage {
     if (!validateWorkspaceState(state)) {
       throw new Error('Некорректная структура WorkspaceState.');
     }
+    const wsId = assertValidWorkspaceId(workspaceId);
 
-    return this.withTx(async (client) => {
+    return this.withTenantTx(wsId, async (client) => {
       const curRes = await client.query<{ version: number; state_json: unknown }>(
         'SELECT version, state_json FROM workspaces WHERE id = $1 FOR UPDATE',
-        [workspaceId],
+        [wsId],
       );
       if (curRes.rows.length === 0) {
-        throw new Error(`Рабочая область "${workspaceId}" не найдена.`);
+        throw new Error(`Рабочая область "${wsId}" не найдена.`);
       }
       const currentVersion = Number(curRes.rows[0].version);
       if (typeof expectedVersion === 'number' && expectedVersion !== currentVersion) {
@@ -278,7 +517,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
       const now = new Date().toISOString();
       const aprRows = await client.query<Record<string, unknown>>(
         'SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200',
-        [workspaceId],
+        [wsId],
       );
       const authApprovals = aprRows.rows.map(mapPgApprovalRow).map(toFrontendApproval);
       const companyName = (state.company?.name || 'Основная компания').slice(0, 120);
@@ -295,36 +534,42 @@ export class PostgresCompanyStorage implements CompanyStorage {
 
       await client.query(
         'UPDATE workspaces SET name = $1, version = $2, state_json = $3::jsonb, updated_at = $4 WHERE id = $5',
-        [companyName, nextVersion, JSON.stringify(stateToSave), now, workspaceId],
+        [companyName, nextVersion, JSON.stringify(stateToSave), now, wsId],
       );
 
-      return { workspaceId, version: nextVersion, state: stateToSave, updatedAt: now };
+      return { workspaceId: wsId, version: nextVersion, state: stateToSave, updatedAt: now };
     });
   }
 
   async createBackup(reason: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<BackupMetadata> {
-    const snap = await this.getWorkspace(workspaceId);
+    const wsId = assertValidWorkspaceId(workspaceId);
+    const snap = await this.getWorkspace(wsId);
     const id = genId('bkp');
     const now = new Date().toISOString();
-    await this.pool.query(
-      'INSERT INTO backups (id, workspace_id, version, reason, state_json, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)',
-      [id, workspaceId, snap.version, reason.slice(0, 200), JSON.stringify(snap.state), now],
-    );
-    return { id, workspaceId, version: snap.version, reason, createdAt: now };
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        'INSERT INTO backups (id, workspace_id, version, reason, state_json, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)',
+        [id, wsId, snap.version, reason.slice(0, 200), JSON.stringify(snap.state), now],
+      );
+    });
+    return { id, workspaceId: wsId, version: snap.version, reason, createdAt: now };
   }
 
   async listBackups(workspaceId = DEFAULT_WORKSPACE_ID, limit = 20): Promise<BackupMetadata[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT id, workspace_id, version, reason, created_at FROM backups WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
-      [workspaceId, limit],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      version: Number(r.version),
-      reason: String(r.reason),
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT id, workspace_id, version, reason, created_at FROM backups WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
+        [wsId, limit],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        version: Number(r.version),
+        reason: String(r.reason),
+        createdAt: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async importWorkspaceWithBackup(
@@ -335,11 +580,12 @@ export class PostgresCompanyStorage implements CompanyStorage {
     if (!validateWorkspaceState(incomingState)) {
       throw new Error('Отклонено: импортируемый файл не прошёл валидацию схемы WorkspaceState.');
     }
-    const backup = await this.createBackup(`Перед импортом JSON (${actorId})`, workspaceId);
-    const current = await this.getWorkspace(workspaceId);
-    const saved = await this.saveWorkspace(incomingState, current.version, workspaceId);
+    const wsId = assertValidWorkspaceId(workspaceId);
+    const backup = await this.createBackup(`Перед импортом JSON (${actorId})`, wsId);
+    const current = await this.getWorkspace(wsId);
+    const saved = await this.saveWorkspace(incomingState, current.version, wsId);
     await this.appendAudit({
-      workspaceId,
+      workspaceId: wsId,
       actorType: 'user',
       actorId,
       initiatingEvent: 'workspace_import',
@@ -358,12 +604,13 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   async resetWorkspaceWithBackup(actorId: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<WorkspaceSnapshot> {
-    const backup = await this.createBackup(`Перед сбросом данных (${actorId})`, workspaceId);
-    const current = await this.getWorkspace(workspaceId);
+    const wsId = assertValidWorkspaceId(workspaceId);
+    const backup = await this.createBackup(`Перед сбросом данных (${actorId})`, wsId);
+    const current = await this.getWorkspace(wsId);
     const seed = createSeedWorkspace();
-    const saved = await this.saveWorkspace(seed, current.version, workspaceId);
+    const saved = await this.saveWorkspace(seed, current.version, wsId);
     await this.appendAudit({
-      workspaceId,
+      workspaceId: wsId,
       actorType: 'user',
       actorId,
       initiatingEvent: 'workspace_reset',
@@ -381,6 +628,8 @@ export class PostgresCompanyStorage implements CompanyStorage {
     return saved;
   }
 
+  // ===== Company Memory =====
+
   async listMemory(params: {
     workspaceId?: string;
     kind?: MemoryKind;
@@ -388,7 +637,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     query?: string;
     limit?: number;
   }): Promise<CompanyMemoryRecord[]> {
-    const wsId = params.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const wsId = assertValidWorkspaceId(params.workspaceId ?? DEFAULT_WORKSPACE_ID);
     const clauses: string[] = ['workspace_id = $1'];
     const args: unknown[] = [wsId];
     if (params.kind) {
@@ -407,8 +656,10 @@ export class PostgresCompanyStorage implements CompanyStorage {
     }
     args.push(Math.min(Math.max(params.limit ?? 50, 1), 200));
     const sql = `SELECT * FROM company_memory WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT $${args.length}`;
-    const res = await this.pool.query<Record<string, unknown>>(sql, args);
-    return res.rows.map(mapMemoryRow);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(sql, args);
+      return res.rows.map(mapMemoryRow);
+    });
   }
 
   async retrieveRelevantMemory(
@@ -416,13 +667,14 @@ export class PostgresCompanyStorage implements CompanyStorage {
     workspaceId = DEFAULT_WORKSPACE_ID,
     limit = 6,
   ): Promise<CompanyMemoryRecord[]> {
+    const wsId = assertValidWorkspaceId(workspaceId);
     const tokens = queryText
       .toLowerCase()
       .split(/[\s,.;:!?()]+/)
       .map((t) => t.trim())
       .filter((t) => t.length >= 3)
       .slice(0, 6);
-    const all = await this.listMemory({ workspaceId, limit: 150 });
+    const all = await this.listMemory({ workspaceId: wsId, limit: 150 });
     if (tokens.length === 0) return all.slice(0, limit);
     return all
       .map((rec) => {
@@ -450,25 +702,27 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }): Promise<CompanyMemoryRecord> {
     const id = genId('mem');
     const now = new Date().toISOString();
-    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
-    await this.pool.query(
-      `INSERT INTO company_memory (id, workspace_id, kind, category, title, content, verification, source, module_id, entity_id, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-      [
-        id,
-        wsId,
-        input.kind,
-        input.category.trim().slice(0, 80),
-        input.title.trim().slice(0, 180),
-        input.content.trim().slice(0, 3000),
-        input.verification,
-        input.source.trim().slice(0, 120),
-        input.moduleId ?? null,
-        input.entityId ?? null,
-        now,
-        now,
-      ],
-    );
+    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO company_memory (id, workspace_id, kind, category, title, content, verification, source, module_id, entity_id, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [
+          id,
+          wsId,
+          input.kind,
+          input.category.trim().slice(0, 80),
+          input.title.trim().slice(0, 180),
+          input.content.trim().slice(0, 3000),
+          input.verification,
+          input.source.trim().slice(0, 120),
+          input.moduleId ?? null,
+          input.entityId ?? null,
+          now,
+          now,
+        ],
+      );
+    });
     return {
       id,
       workspaceId: wsId,
@@ -490,33 +744,41 @@ export class PostgresCompanyStorage implements CompanyStorage {
     patch: Partial<Pick<CompanyMemoryRecord, 'title' | 'content' | 'category' | 'verification'>>,
     workspaceId = DEFAULT_WORKSPACE_ID,
   ): Promise<CompanyMemoryRecord | null> {
-    const existingRes = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM company_memory WHERE id = $1 AND workspace_id = $2',
-      [id, workspaceId],
-    );
-    if (existingRes.rows.length === 0) return null;
-    const prev = mapMemoryRow(existingRes.rows[0]);
-    const now = new Date().toISOString();
-    const next = {
-      title: patch.title?.trim().slice(0, 180) || prev.title,
-      content: patch.content?.trim().slice(0, 3000) || prev.content,
-      category: patch.category?.trim().slice(0, 80) || prev.category,
-      verification: patch.verification ?? prev.verification,
-    };
-    await this.pool.query(
-      'UPDATE company_memory SET title = $1, content = $2, category = $3, verification = $4, updated_at = $5 WHERE id = $6 AND workspace_id = $7',
-      [next.title, next.content, next.category, next.verification, now, id, workspaceId],
-    );
-    return { ...prev, ...next, updatedAt: now };
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const existingRes = await client.query<Record<string, unknown>>(
+        'SELECT * FROM company_memory WHERE id = $1 AND workspace_id = $2',
+        [id, wsId],
+      );
+      if (existingRes.rows.length === 0) return null;
+      const prev = mapMemoryRow(existingRes.rows[0]);
+      const now = new Date().toISOString();
+      const next = {
+        title: patch.title?.trim().slice(0, 180) || prev.title,
+        content: patch.content?.trim().slice(0, 3000) || prev.content,
+        category: patch.category?.trim().slice(0, 80) || prev.category,
+        verification: patch.verification ?? prev.verification,
+      };
+      await client.query(
+        'UPDATE company_memory SET title = $1, content = $2, category = $3, verification = $4, updated_at = $5 WHERE id = $6 AND workspace_id = $7',
+        [next.title, next.content, next.category, next.verification, now, id, wsId],
+      );
+      return { ...prev, ...next, updatedAt: now };
+    });
   }
 
   async deleteMemory(id: string, workspaceId = DEFAULT_WORKSPACE_ID): Promise<boolean> {
-    const res = await this.pool.query(
-      'DELETE FROM company_memory WHERE id = $1 AND workspace_id = $2',
-      [id, workspaceId],
-    );
-    return Number(res.rowCount ?? 0) > 0;
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        'DELETE FROM company_memory WHERE id = $1 AND workspace_id = $2',
+        [id, wsId],
+      );
+      return Number(res.rowCount ?? 0) > 0;
+    });
   }
+
+  // ===== Persistent Events Queue =====
 
   async enqueueEvent(input: {
     workspaceId?: string;
@@ -531,79 +793,89 @@ export class PostgresCompanyStorage implements CompanyStorage {
     payload?: Record<string, unknown>;
     maxAttempts?: number;
   }): Promise<{ event: PersistentEventRecord; deduplicated: boolean }> {
-    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
     const idemKey =
       input.idempotencyKey ||
       `${wsId}:${input.type}:${input.entityId ?? 'none'}:${sha256(input.title).slice(0, 12)}:${Math.floor(Date.now() / 60_000)}`;
 
-    const existing = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM events WHERE idempotency_key = $1',
-      [idemKey],
-    );
-    if (existing.rows.length > 0) {
-      return { event: mapEventRow(existing.rows[0]), deduplicated: true };
-    }
+    return this.withTenantTx(wsId, async (client) => {
+      const existing = await client.query<Record<string, unknown>>(
+        'SELECT * FROM events WHERE idempotency_key = $1 AND workspace_id = $2',
+        [idemKey, wsId],
+      );
+      if (existing.rows.length > 0) {
+        return { event: mapEventRow(existing.rows[0]), deduplicated: true };
+      }
 
-    const id = genId('evt');
-    const now = new Date().toISOString();
-    const maxAttempts = input.maxAttempts ?? 3;
-    const payload = input.payload ?? {};
+      const id = genId('evt');
+      const now = new Date().toISOString();
+      const maxAttempts = input.maxAttempts ?? 3;
+      const payload = input.payload ?? {};
 
-    await this.pool.query(
-      `INSERT INTO events
-       (id, workspace_id, idempotency_key, type, severity, title, description, module_id, entity_id, responsible_employee_id, payload_json, status, attempts, max_attempts, next_run_at, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'pending',0,$12,$13,$14)`,
-      [
-        id,
-        wsId,
-        idemKey,
-        input.type,
-        input.severity,
-        input.title.slice(0, 200),
-        input.description.slice(0, 2000),
-        input.moduleId,
-        input.entityId ?? null,
-        input.responsibleEmployeeId ?? null,
-        JSON.stringify(payload),
-        maxAttempts,
-        now,
-        now,
-      ],
-    );
+      await client.query(
+        `INSERT INTO events
+         (id, workspace_id, idempotency_key, type, severity, title, description, module_id, entity_id, responsible_employee_id, payload_json, status, attempts, max_attempts, next_run_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'pending',0,$12,$13,$14)`,
+        [
+          id,
+          wsId,
+          idemKey,
+          input.type,
+          input.severity,
+          input.title.slice(0, 200),
+          input.description.slice(0, 2000),
+          input.moduleId,
+          input.entityId ?? null,
+          input.responsibleEmployeeId ?? null,
+          JSON.stringify(payload),
+          maxAttempts,
+          now,
+          now,
+        ],
+      );
 
-    return {
-      event: {
-        id,
-        workspaceId: wsId,
-        idempotencyKey: idemKey,
-        type: input.type,
-        severity: input.severity,
-        title: input.title,
-        description: input.description,
-        moduleId: input.moduleId,
-        entityId: input.entityId ?? null,
-        responsibleEmployeeId: input.responsibleEmployeeId ?? null,
-        payload,
-        status: 'pending',
-        attempts: 0,
-        maxAttempts,
-        nextRunAt: now,
-        lastError: null,
-        createdAt: now,
-        processedAt: null,
-      },
-      deduplicated: false,
-    };
+      return {
+        event: {
+          id,
+          workspaceId: wsId,
+          idempotencyKey: idemKey,
+          type: input.type,
+          severity: input.severity,
+          title: input.title,
+          description: input.description,
+          moduleId: input.moduleId,
+          entityId: input.entityId ?? null,
+          responsibleEmployeeId: input.responsibleEmployeeId ?? null,
+          payload,
+          status: 'pending',
+          attempts: 0,
+          maxAttempts,
+          nextRunAt: now,
+          lastError: null,
+          createdAt: now,
+          processedAt: null,
+        },
+        deduplicated: false,
+      };
+    });
   }
 
   async recoverStuckEvents(nowIso = new Date().toISOString()): Promise<number> {
-    const res = await this.pool.query(
-      `UPDATE events
-       SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL
-       WHERE status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1)`,
-      [nowIso],
-    );
-    return Number(res.rowCount ?? 0);
+    const workspaceIds = await this.listActiveWorkspaceIds();
+    let totalRecovered = 0;
+    for (const wsId of workspaceIds) {
+      const recovered = await this.withTenantTx(wsId, async (client) => {
+        const res = await client.query(
+          `UPDATE events
+           SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL
+           WHERE workspace_id = $2 AND status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1)`,
+          [nowIso, wsId],
+        );
+        return Number(res.rowCount ?? 0);
+      });
+      totalRecovered += recovered;
+    }
+    return totalRecovered;
   }
 
   async claimNextPendingEvent(
@@ -612,65 +884,101 @@ export class PostgresCompanyStorage implements CompanyStorage {
     leaseDurationMs = 120_000,
   ): Promise<PersistentEventRecord | null> {
     const leaseExpires = new Date(Date.parse(nowIso) + leaseDurationMs).toISOString();
-    const res = await this.pool.query<Record<string, unknown>>(
-      `WITH candidate AS (
-         SELECT id FROM events
-         WHERE (status = 'pending' AND next_run_at <= $1)
-            OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1))
-         ORDER BY created_at ASC
-         LIMIT 1
-         FOR UPDATE SKIP LOCKED
-       )
-       UPDATE events e
-       SET status = 'processing',
-           attempts = e.attempts + 1,
-           lease_owner = $2,
-           lease_expires_at = $3
-       FROM candidate
-       WHERE e.id = candidate.id
-       RETURNING e.*`,
-      [nowIso, leaseOwner, leaseExpires],
-    );
-    if (res.rows.length === 0) return null;
-    return mapEventRow(res.rows[0]);
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const peek = await this.pool.query<{ workspace_id: string | null }>(
+        'SELECT sys_peek_next_due_event_workspace($1) AS workspace_id',
+        [nowIso],
+      );
+      const targetWs = peek.rows[0]?.workspace_id;
+      if (!targetWs || !targetWs.trim()) return null;
+
+      const claimed = await this.withTenantTx(targetWs, async (client) => {
+        const res = await client.query<Record<string, unknown>>(
+          `WITH candidate AS (
+             SELECT id FROM events
+             WHERE workspace_id = $4
+               AND (
+                 (status = 'pending' AND next_run_at <= $1)
+                 OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= $1))
+               )
+             ORDER BY created_at ASC
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED
+           )
+           UPDATE events e
+           SET status = 'processing',
+               attempts = e.attempts + 1,
+               lease_owner = $2,
+               lease_expires_at = $3
+           FROM candidate
+           WHERE e.id = candidate.id AND e.workspace_id = $4
+           RETURNING e.*`,
+          [nowIso, leaseOwner, leaseExpires, targetWs],
+        );
+        return res.rows[0] ? mapEventRow(res.rows[0]) : null;
+      });
+
+      if (claimed) return claimed;
+    }
+
+    return null;
   }
 
-  async completeEvent(id: string): Promise<void> {
-    await this.pool.query(
-      "UPDATE events SET status = 'completed', processed_at = $1, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $2",
-      [new Date().toISOString(), id],
-    );
+  async completeEvent(id: string, workspaceId?: string): Promise<void> {
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveEventWorkspace(id);
+    if (!wsId) return;
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        "UPDATE events SET status = 'completed', processed_at = $1, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $2 AND workspace_id = $3",
+        [new Date().toISOString(), id, wsId],
+      );
+    });
   }
 
-  async failEvent(id: string, errorMessage: string): Promise<QueueEventStatus> {
-    const res = await this.pool.query<{ attempts: number; max_attempts: number }>(
-      'SELECT attempts, max_attempts FROM events WHERE id = $1',
-      [id],
-    );
-    if (res.rows.length === 0) return 'dead_letter';
-    const row = res.rows[0];
-    const exhausted = Number(row.attempts) >= Number(row.max_attempts);
-    const nextStatus: QueueEventStatus = exhausted ? 'dead_letter' : 'pending';
-    const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, Math.max(0, Number(row.attempts) - 1)));
-    const nextRunAt = new Date(Date.now() + backoffMs).toISOString();
-    await this.pool.query(
-      'UPDATE events SET status = $1, last_error = $2, next_run_at = $3, lease_owner = NULL, lease_expires_at = NULL WHERE id = $4',
-      [nextStatus, errorMessage.slice(0, 600), nextRunAt, id],
-    );
-    return nextStatus;
+  async failEvent(id: string, errorMessage: string, workspaceId?: string): Promise<QueueEventStatus> {
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveEventWorkspace(id);
+    if (!wsId) return 'dead_letter';
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<{ attempts: number; max_attempts: number }>(
+        'SELECT attempts, max_attempts FROM events WHERE id = $1 AND workspace_id = $2',
+        [id, wsId],
+      );
+      if (res.rows.length === 0) return 'dead_letter';
+      const row = res.rows[0];
+      const exhausted = Number(row.attempts) >= Number(row.max_attempts);
+      const nextStatus: QueueEventStatus = exhausted ? 'dead_letter' : 'pending';
+      const backoffMs = Math.min(60_000, 5_000 * Math.pow(2, Math.max(0, Number(row.attempts) - 1)));
+      const nextRunAt = new Date(Date.now() + backoffMs).toISOString();
+      await client.query(
+        'UPDATE events SET status = $1, last_error = $2, next_run_at = $3, lease_owner = NULL, lease_expires_at = NULL WHERE id = $4 AND workspace_id = $5',
+        [nextStatus, errorMessage.slice(0, 600), nextRunAt, id, wsId],
+      );
+      return nextStatus;
+    });
   }
 
   async listEvents(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50): Promise<PersistentEventRecord[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM events WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
-      [workspaceId, Math.min(Math.max(limit, 1), 200)],
-    );
-    return res.rows.map(mapEventRow);
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM events WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
+        [wsId, Math.min(Math.max(limit, 1), 200)],
+      );
+      return res.rows.map(mapEventRow);
+    });
   }
 
-  async getEventById(id: string): Promise<PersistentEventRecord | null> {
-    const res = await this.pool.query<Record<string, unknown>>('SELECT * FROM events WHERE id = $1', [id]);
-    return res.rows[0] ? mapEventRow(res.rows[0]) : null;
+  async getEventById(id: string, workspaceId?: string): Promise<PersistentEventRecord | null> {
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveEventWorkspace(id);
+    if (!wsId) return null;
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM events WHERE id = $1 AND workspace_id = $2',
+        [id, wsId],
+      );
+      return res.rows[0] ? mapEventRow(res.rows[0]) : null;
+    });
   }
 
   async getQueueStats(workspaceId = DEFAULT_WORKSPACE_ID): Promise<{
@@ -680,65 +988,78 @@ export class PostgresCompanyStorage implements CompanyStorage {
     deadLetter: number;
     lastProcessedAt: string | null;
   }> {
-    const counts = await this.pool.query<{ status: string; cnt: string }>(
-      'SELECT status, COUNT(*)::text AS cnt FROM events WHERE workspace_id = $1 GROUP BY status',
-      [workspaceId],
-    );
-    const map = new Map(counts.rows.map((r) => [String(r.status), Number(r.cnt)]));
-    const last = await this.pool.query<{ processed_at: string }>(
-      "SELECT processed_at FROM events WHERE workspace_id = $1 AND status = 'completed' ORDER BY processed_at DESC LIMIT 1",
-      [workspaceId],
-    );
-    return {
-      pending: map.get('pending') ?? 0,
-      processing: map.get('processing') ?? 0,
-      completed: map.get('completed') ?? 0,
-      deadLetter: map.get('dead_letter') ?? 0,
-      lastProcessedAt: last.rows[0]?.processed_at
-        ? new Date(String(last.rows[0].processed_at)).toISOString()
-        : null,
-    };
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const counts = await client.query<{ status: string; cnt: string }>(
+        'SELECT status, COUNT(*)::text AS cnt FROM events WHERE workspace_id = $1 GROUP BY status',
+        [wsId],
+      );
+      const map = new Map(counts.rows.map((r) => [String(r.status), Number(r.cnt)]));
+      const last = await client.query<{ processed_at: string }>(
+        "SELECT processed_at FROM events WHERE workspace_id = $1 AND status = 'completed' ORDER BY processed_at DESC LIMIT 1",
+        [wsId],
+      );
+      return {
+        pending: map.get('pending') ?? 0,
+        processing: map.get('processing') ?? 0,
+        completed: map.get('completed') ?? 0,
+        deadLetter: map.get('dead_letter') ?? 0,
+        lastProcessedAt: last.rows[0]?.processed_at
+          ? new Date(String(last.rows[0].processed_at)).toISOString()
+          : null,
+      };
+    });
   }
 
+  // ===== Workflow Runs =====
+
   async recordWorkflowRun(run: Omit<WorkflowRunRecord, 'id'>): Promise<WorkflowRunRecord> {
+    const wsId = assertValidWorkspaceId(run.workspaceId);
     const id = genId('wfr');
-    await this.pool.query(
-      `INSERT INTO workflow_runs (id, workspace_id, event_id, rule_id, rule_name, status, steps_json, error, started_at, completed_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)`,
-      [
-        id,
-        run.workspaceId,
-        run.eventId,
-        run.ruleId,
-        run.ruleName,
-        run.status,
-        JSON.stringify(run.steps),
-        run.error,
-        run.startedAt,
-        run.completedAt,
-      ],
-    );
-    return { id, ...run };
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO workflow_runs (id, workspace_id, event_id, rule_id, rule_name, status, steps_json, error, started_at, completed_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10)`,
+        [
+          id,
+          wsId,
+          run.eventId,
+          run.ruleId,
+          run.ruleName,
+          run.status,
+          JSON.stringify(run.steps),
+          run.error,
+          run.startedAt,
+          run.completedAt,
+        ],
+      );
+    });
+    return { id, ...run, workspaceId: wsId };
   }
 
   async listWorkflowRuns(workspaceId = DEFAULT_WORKSPACE_ID, limit = 50): Promise<WorkflowRunRecord[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM workflow_runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT $2',
-      [workspaceId, Math.min(Math.max(limit, 1), 200)],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      eventId: String(r.event_id),
-      ruleId: String(r.rule_id),
-      ruleName: String(r.rule_name),
-      status: String(r.status) as WorkflowRunRecord['status'],
-      steps: parseJsonCol(r.steps_json),
-      error: r.error ? String(r.error) : null,
-      startedAt: new Date(String(r.started_at)).toISOString(),
-      completedAt: r.completed_at ? new Date(String(r.completed_at)).toISOString() : null,
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM workflow_runs WHERE workspace_id = $1 ORDER BY started_at DESC LIMIT $2',
+        [wsId, Math.min(Math.max(limit, 1), 200)],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        eventId: String(r.event_id),
+        ruleId: String(r.rule_id),
+        ruleName: String(r.rule_name),
+        status: String(r.status) as WorkflowRunRecord['status'],
+        steps: parseJsonCol(r.steps_json),
+        error: r.error ? String(r.error) : null,
+        startedAt: new Date(String(r.started_at)).toISOString(),
+        completedAt: r.completed_at ? new Date(String(r.completed_at)).toISOString() : null,
+      }));
+    });
   }
+
+  // ===== Approvals State Machine =====
 
   async createApproval(input: {
     workspaceId?: string;
@@ -754,7 +1075,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     payload: Record<string, unknown>;
     ttlHours?: number;
   }): Promise<ServerApprovalRecord> {
-    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
     const id = genId('apr');
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + (input.ttlHours ?? 24) * 60 * 60 * 1000).toISOString();
@@ -763,29 +1084,31 @@ export class PostgresCompanyStorage implements CompanyStorage {
       targetEntityId: input.targetEntityId ?? null,
       payload: input.payload,
     });
-    await this.pool.query(
-      `INSERT INTO approvals
-       (id, workspace_id, source, trigger_text, action_type, permission_level, title, description, reasoning, module_id, target_entity_id, payload_json, payload_hash, status, executed_once, created_at, updated_at, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,'pending',FALSE,$14,$15,$16)`,
-      [
-        id,
-        wsId,
-        input.source,
-        input.trigger,
-        input.actionType,
-        input.permissionLevel,
-        input.title,
-        input.description,
-        input.reasoning,
-        input.moduleId,
-        input.targetEntityId ?? null,
-        JSON.stringify(input.payload),
-        payloadHash,
-        now,
-        now,
-        expiresAt,
-      ],
-    );
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO approvals
+         (id, workspace_id, source, trigger_text, action_type, permission_level, title, description, reasoning, module_id, target_entity_id, payload_json, payload_hash, status, executed_once, created_at, updated_at, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,'pending',FALSE,$14,$15,$16)`,
+        [
+          id,
+          wsId,
+          input.source,
+          input.trigger,
+          input.actionType,
+          input.permissionLevel,
+          input.title,
+          input.description,
+          input.reasoning,
+          input.moduleId,
+          input.targetEntityId ?? null,
+          JSON.stringify(input.payload),
+          payloadHash,
+          now,
+          now,
+          expiresAt,
+        ],
+      );
+    });
     return {
       id,
       workspaceId: wsId,
@@ -811,37 +1134,44 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   async getApproval(id: string, workspaceId?: string): Promise<ServerApprovalRecord | null> {
-    const res = workspaceId
-      ? await this.pool.query<Record<string, unknown>>(
-          'SELECT * FROM approvals WHERE id = $1 AND workspace_id = $2',
-          [id, workspaceId],
-        )
-      : await this.pool.query<Record<string, unknown>>('SELECT * FROM approvals WHERE id = $1', [id]);
-    return res.rows[0] ? mapPgApprovalRow(res.rows[0]) : null;
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM approvals WHERE id = $1 AND workspace_id = $2',
+        [id, wsId],
+      );
+      return res.rows[0] ? mapPgApprovalRow(res.rows[0]) : null;
+    });
   }
 
   async listApprovals(workspaceId = DEFAULT_WORKSPACE_ID, status?: string): Promise<ServerApprovalRecord[]> {
-    const res = status
-      ? await this.pool.query<Record<string, unknown>>(
-          'SELECT * FROM approvals WHERE workspace_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200',
-          [workspaceId, status],
-        )
-      : await this.pool.query<Record<string, unknown>>(
-          'SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200',
-          [workspaceId],
-        );
-    return res.rows.map(mapPgApprovalRow);
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = status
+        ? await client.query<Record<string, unknown>>(
+            'SELECT * FROM approvals WHERE workspace_id = $1 AND status = $2 ORDER BY created_at DESC LIMIT 200',
+            [wsId, status],
+          )
+        : await client.query<Record<string, unknown>>(
+            'SELECT * FROM approvals WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 200',
+            [wsId],
+          );
+      return res.rows.map(mapPgApprovalRow);
+    });
   }
 
   async claimApprovalForExecution(id: string, workspaceId: string, decidedBy: string): Promise<boolean> {
+    const wsId = assertValidWorkspaceId(workspaceId);
     const now = new Date().toISOString();
-    const res = await this.pool.query(
-      `UPDATE approvals
-       SET status = 'executing', executed_once = TRUE, decided_by = $1, updated_at = $2
-       WHERE id = $3 AND workspace_id = $4 AND status = 'pending' AND executed_once = FALSE AND expires_at >= $2`,
-      [decidedBy, now, id, workspaceId],
-    );
-    return Number(res.rowCount ?? 0) === 1;
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        `UPDATE approvals
+         SET status = 'executing', executed_once = TRUE, decided_by = $1, updated_at = $2
+         WHERE id = $3 AND workspace_id = $4 AND status = 'pending' AND executed_once = FALSE AND expires_at >= $2`,
+        [decidedBy, now, id, wsId],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    });
   }
 
   async finalizeApprovalExecution(params: {
@@ -850,13 +1180,16 @@ export class PostgresCompanyStorage implements CompanyStorage {
     finalStatus: 'completed' | 'failed' | 'requires_manual_recovery';
     resultMessage: string;
   }): Promise<boolean> {
-    const res = await this.pool.query(
-      `UPDATE approvals
-       SET status = $1, result_message = $2, updated_at = $3
-       WHERE id = $4 AND workspace_id = $5 AND status = 'executing'`,
-      [params.finalStatus, params.resultMessage.slice(0, 1000), new Date().toISOString(), params.id, params.workspaceId],
-    );
-    return Number(res.rowCount ?? 0) === 1;
+    const wsId = assertValidWorkspaceId(params.workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        `UPDATE approvals
+         SET status = $1, result_message = $2, updated_at = $3
+         WHERE id = $4 AND workspace_id = $5 AND status = 'executing'`,
+        [params.finalStatus, params.resultMessage.slice(0, 1000), new Date().toISOString(), params.id, wsId],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    });
   }
 
   async markApprovalStatus(params: {
@@ -867,22 +1200,25 @@ export class PostgresCompanyStorage implements CompanyStorage {
     resultMessage: string;
     decidedBy: string;
   }): Promise<boolean> {
+    const wsId = assertValidWorkspaceId(params.workspaceId);
     const expected = Array.isArray(params.expectedStatus) ? params.expectedStatus : [params.expectedStatus];
-    const res = await this.pool.query(
-      `UPDATE approvals
-       SET status = $1, result_message = $2, decided_by = $3, updated_at = $4
-       WHERE id = $5 AND workspace_id = $6 AND status = ANY($7::text[])`,
-      [
-        params.nextStatus,
-        params.resultMessage.slice(0, 1000),
-        params.decidedBy,
-        new Date().toISOString(),
-        params.id,
-        params.workspaceId,
-        expected,
-      ],
-    );
-    return Number(res.rowCount ?? 0) === 1;
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        `UPDATE approvals
+         SET status = $1, result_message = $2, decided_by = $3, updated_at = $4
+         WHERE id = $5 AND workspace_id = $6 AND status = ANY($7::text[])`,
+        [
+          params.nextStatus,
+          params.resultMessage.slice(0, 1000),
+          params.decidedBy,
+          new Date().toISOString(),
+          params.id,
+          wsId,
+          expected,
+        ],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    });
   }
 
   async resolveManualRecovery(params: {
@@ -906,98 +1242,108 @@ export class PostgresCompanyStorage implements CompanyStorage {
     staleBeforeIso = new Date().toISOString(),
     workspaceId?: string,
   ): Promise<number> {
-    const res = workspaceId
-      ? await this.pool.query(
+    const targets = workspaceId ? [assertValidWorkspaceId(workspaceId)] : await this.listActiveWorkspaceIds();
+    let total = 0;
+    for (const wsId of targets) {
+      const recovered = await this.withTenantTx(wsId, async (client) => {
+        const res = await client.query(
           `UPDATE approvals
            SET status = 'requires_manual_recovery',
                result_message = 'Выполнение прервано сбоем процесса (требуется ручная проверка).',
                updated_at = $1
            WHERE workspace_id = $2 AND status = 'executing' AND updated_at <= $3`,
-          [new Date().toISOString(), workspaceId, staleBeforeIso],
-        )
-      : await this.pool.query(
-          `UPDATE approvals
-           SET status = 'requires_manual_recovery',
-               result_message = 'Выполнение прервано сбоем процесса (требуется ручная проверка).',
-               updated_at = $1
-           WHERE status = 'executing' AND updated_at <= $2`,
-          [new Date().toISOString(), staleBeforeIso],
+          [new Date().toISOString(), wsId, staleBeforeIso],
         );
-    return Number(res.rowCount ?? 0);
+        return Number(res.rowCount ?? 0);
+      });
+      total += recovered;
+    }
+    return total;
   }
 
+  // ===== Immutable Audit =====
+
   async appendAudit(entry: Omit<ImmutableAuditRecord, 'id' | 'timestamp'>): Promise<ImmutableAuditRecord> {
+    const wsId = assertValidWorkspaceId(entry.workspaceId);
     const id = genId('iaud');
     const timestamp = new Date().toISOString();
-    await this.pool.query(
-      `INSERT INTO immutable_audit
-       (id, workspace_id, timestamp, actor_type, actor_id, initiating_event, target_module, target_entity_id, operation, permission_level, permission_decision, approval_id, payload_hash, status, result_summary, error_message)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
-      [
-        id,
-        entry.workspaceId,
-        timestamp,
-        entry.actorType,
-        entry.actorId,
-        entry.initiatingEvent.slice(0, 200),
-        entry.targetModule,
-        entry.targetEntityId,
-        entry.operation,
-        entry.permissionLevel,
-        entry.permissionDecision,
-        entry.approvalId,
-        entry.payloadHash,
-        entry.status,
-        entry.resultSummary.slice(0, 1000),
-        entry.errorMessage ? entry.errorMessage.slice(0, 1000) : null,
-      ],
-    );
-    return { id, timestamp, ...entry };
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO immutable_audit
+         (id, workspace_id, timestamp, actor_type, actor_id, initiating_event, target_module, target_entity_id, operation, permission_level, permission_decision, approval_id, payload_hash, status, result_summary, error_message)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [
+          id,
+          wsId,
+          timestamp,
+          entry.actorType,
+          entry.actorId,
+          entry.initiatingEvent.slice(0, 200),
+          entry.targetModule,
+          entry.targetEntityId,
+          entry.operation,
+          entry.permissionLevel,
+          entry.permissionDecision,
+          entry.approvalId,
+          entry.payloadHash,
+          entry.status,
+          entry.resultSummary.slice(0, 1000),
+          entry.errorMessage ? entry.errorMessage.slice(0, 1000) : null,
+        ],
+      );
+    });
+    return { id, timestamp, ...entry, workspaceId: wsId };
   }
 
   async listAudit(workspaceId = DEFAULT_WORKSPACE_ID, limit = 100): Promise<ImmutableAuditRecord[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM immutable_audit WHERE workspace_id = $1 ORDER BY timestamp DESC LIMIT $2',
-      [workspaceId, Math.min(Math.max(limit, 1), 300)],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      timestamp: new Date(String(r.timestamp)).toISOString(),
-      actorType: String(r.actor_type) as ImmutableAuditRecord['actorType'],
-      actorId: String(r.actor_id),
-      initiatingEvent: String(r.initiating_event),
-      targetModule: String(r.target_module),
-      targetEntityId: r.target_entity_id ? String(r.target_entity_id) : null,
-      operation: String(r.operation),
-      permissionLevel: String(r.permission_level),
-      permissionDecision: String(r.permission_decision),
-      approvalId: r.approval_id ? String(r.approval_id) : null,
-      payloadHash: r.payload_hash ? String(r.payload_hash) : null,
-      status: String(r.status) as ImmutableAuditRecord['status'],
-      resultSummary: String(r.result_summary),
-      errorMessage: r.error_message ? String(r.error_message) : null,
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM immutable_audit WHERE workspace_id = $1 ORDER BY timestamp DESC LIMIT $2',
+        [wsId, Math.min(Math.max(limit, 1), 300)],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        timestamp: new Date(String(r.timestamp)).toISOString(),
+        actorType: String(r.actor_type) as ImmutableAuditRecord['actorType'],
+        actorId: String(r.actor_id),
+        initiatingEvent: String(r.initiating_event),
+        targetModule: String(r.target_module),
+        targetEntityId: r.target_entity_id ? String(r.target_entity_id) : null,
+        operation: String(r.operation),
+        permissionLevel: String(r.permission_level),
+        permissionDecision: String(r.permission_decision),
+        approvalId: r.approval_id ? String(r.approval_id) : null,
+        payloadHash: r.payload_hash ? String(r.payload_hash) : null,
+        status: String(r.status) as ImmutableAuditRecord['status'],
+        resultSummary: String(r.result_summary),
+        errorMessage: r.error_message ? String(r.error_message) : null,
+      }));
+    });
   }
 
+  // ===== Idempotency & Webhooks =====
+
   async getIdempotencyResult(key: string, workspaceId?: string): Promise<Record<string, unknown> | null> {
-    const res = workspaceId
-      ? await this.pool.query<{ result_json: unknown }>(
-          'SELECT result_json FROM idempotency_keys WHERE key = $1 AND workspace_id = $2',
-          [key, workspaceId],
-        )
-      : await this.pool.query<{ result_json: unknown }>(
-          'SELECT result_json FROM idempotency_keys WHERE key = $1',
-          [key],
-        );
-    return res.rows[0] ? parseJsonCol<Record<string, unknown>>(res.rows[0].result_json) : null;
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<{ result_json: unknown }>(
+        'SELECT result_json FROM idempotency_keys WHERE key = $1 AND workspace_id = $2',
+        [key, wsId],
+      );
+      return res.rows[0] ? parseJsonCol<Record<string, unknown>>(res.rows[0].result_json) : null;
+    });
   }
 
   async storeIdempotencyResult(key: string, workspaceId: string, result: Record<string, unknown>): Promise<void> {
-    await this.pool.query(
-      'INSERT INTO idempotency_keys (key, workspace_id, result_json, created_at) VALUES ($1,$2,$3::jsonb,$4) ON CONFLICT (key) DO NOTHING',
-      [key, workspaceId, JSON.stringify(result), new Date().toISOString()],
-    );
+    const wsId = assertValidWorkspaceId(workspaceId);
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        'INSERT INTO idempotency_keys (key, workspace_id, result_json, created_at) VALUES ($1,$2,$3::jsonb,$4) ON CONFLICT (key) DO NOTHING',
+        [key, wsId, JSON.stringify(result), new Date().toISOString()],
+      );
+    });
   }
 
   async registerWebhookMessage(
@@ -1005,11 +1351,14 @@ export class PostgresCompanyStorage implements CompanyStorage {
     channel: string,
     workspaceId = DEFAULT_WORKSPACE_ID,
   ): Promise<boolean> {
-    const res = await this.pool.query(
-      'INSERT INTO provider_webhooks (workspace_id, channel, external_message_id, received_at) VALUES ($1,$2,$3,$4) ON CONFLICT (workspace_id, channel, external_message_id) DO NOTHING',
-      [workspaceId, channel, externalMessageId, new Date().toISOString()],
-    );
-    return Number(res.rowCount ?? 0) === 1;
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        'INSERT INTO provider_webhooks (workspace_id, channel, external_message_id, received_at) VALUES ($1,$2,$3,$4) ON CONFLICT (workspace_id, channel, external_message_id) DO NOTHING',
+        [wsId, channel, externalMessageId, new Date().toISOString()],
+      );
+      return Number(res.rowCount ?? 0) === 1;
+    });
   }
 
   async quarantineWebhookMessage(input: {
@@ -1021,19 +1370,21 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }): Promise<WebhookQuarantineRecord> {
     const id = genId('wq');
     const receivedAt = new Date().toISOString();
-    await this.pool.query(
-      `INSERT INTO webhook_quarantine (id, channel, external_message_id, sender_external_id, reason, payload_json, received_at)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
-      [
-        id,
-        input.channel,
-        input.externalMessageId.slice(0, 200),
-        input.senderExternalId.slice(0, 200),
-        input.reason.slice(0, 160),
-        JSON.stringify(input.payload ?? {}),
-        receivedAt,
-      ],
-    );
+    await this.withSystemTx('webhook_quarantine', async (client) => {
+      await client.query(
+        `INSERT INTO webhook_quarantine (id, channel, external_message_id, sender_external_id, reason, payload_json, received_at)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+        [
+          id,
+          input.channel,
+          input.externalMessageId.slice(0, 200),
+          input.senderExternalId.slice(0, 200),
+          input.reason.slice(0, 160),
+          JSON.stringify(input.payload ?? {}),
+          receivedAt,
+        ],
+      );
+    });
     return {
       id,
       channel: input.channel,
@@ -1046,28 +1397,35 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   async listWebhookQuarantine(limit = 50): Promise<WebhookQuarantineRecord[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM webhook_quarantine ORDER BY received_at DESC LIMIT $1',
-      [Math.min(Math.max(limit, 1), 200)],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      channel: String(r.channel),
-      externalMessageId: String(r.external_message_id),
-      senderExternalId: String(r.sender_external_id),
-      reason: String(r.reason),
-      payload: parseJsonCol<Record<string, unknown>>(r.payload_json),
-      receivedAt: new Date(String(r.received_at)).toISOString(),
-    }));
+    return this.withSystemTx('webhook_quarantine', async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM webhook_quarantine ORDER BY received_at DESC LIMIT $1',
+        [Math.min(Math.max(limit, 1), 200)],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        channel: String(r.channel),
+        externalMessageId: String(r.external_message_id),
+        senderExternalId: String(r.sender_external_id),
+        reason: String(r.reason),
+        payload: parseJsonCol<Record<string, unknown>>(r.payload_json),
+        receivedAt: new Date(String(r.received_at)).toISOString(),
+      }));
+    });
   }
 
+  // ===== Channels & Deliveries =====
+
   async bindChannelClient(workspaceId: string, channel: string, externalId: string, clientId: string): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO channel_bindings (id, workspace_id, channel, external_id, client_id, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6)
-       ON CONFLICT (workspace_id, channel, external_id) DO UPDATE SET client_id = EXCLUDED.client_id`,
-      [genId('chb'), workspaceId, channel, externalId.trim(), clientId, new Date().toISOString()],
-    );
+    const wsId = assertValidWorkspaceId(workspaceId);
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO channel_bindings (id, workspace_id, channel, external_id, client_id, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (workspace_id, channel, external_id) DO UPDATE SET client_id = EXCLUDED.client_id`,
+        [genId('chb'), wsId, channel, externalId.trim(), clientId, new Date().toISOString()],
+      );
+    });
   }
 
   async findClientByChannelExternalId(
@@ -1076,14 +1434,17 @@ export class PostgresCompanyStorage implements CompanyStorage {
     workspaceId?: string,
   ): Promise<{ workspaceId: string; clientId: string } | null> {
     if (workspaceId) {
-      const res = await this.pool.query<{ workspace_id: string; client_id: string }>(
-        'SELECT workspace_id, client_id FROM channel_bindings WHERE workspace_id = $1 AND channel = $2 AND external_id = $3',
-        [workspaceId, channel, externalId.trim()],
-      );
-      return res.rows[0] ? { workspaceId: res.rows[0].workspace_id, clientId: res.rows[0].client_id } : null;
+      const wsId = assertValidWorkspaceId(workspaceId);
+      return this.withTenantTx(wsId, async (client) => {
+        const res = await client.query<{ workspace_id: string; client_id: string }>(
+          'SELECT workspace_id, client_id FROM channel_bindings WHERE workspace_id = $1 AND channel = $2 AND external_id = $3',
+          [wsId, channel, externalId.trim()],
+        );
+        return res.rows[0] ? { workspaceId: res.rows[0].workspace_id, clientId: res.rows[0].client_id } : null;
+      });
     }
     const res = await this.pool.query<{ workspace_id: string; client_id: string }>(
-      'SELECT workspace_id, client_id FROM channel_bindings WHERE channel = $1 AND external_id = $2 LIMIT 2',
+      'SELECT workspace_id, client_id FROM sys_resolve_channel_binding($1, $2)',
       [channel, externalId.trim()],
     );
     if (res.rows.length !== 1) return null;
@@ -1134,7 +1495,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     }
 
     const res = await this.pool.query<{ workspace_id: string; client_id: string }>(
-      'SELECT workspace_id, client_id FROM channel_bindings WHERE channel = $1 AND external_id = $2 LIMIT 2',
+      'SELECT workspace_id, client_id FROM sys_resolve_channel_binding($1, $2)',
       [params.channel, params.senderExternalId.trim()],
     );
     if (res.rows.length === 0) return { resolved: false, reason: 'unbound_external_sender' };
@@ -1153,41 +1514,47 @@ export class PostgresCompanyStorage implements CompanyStorage {
   async listChannelBindings(
     workspaceId: string,
   ): Promise<Array<{ id: string; channel: string; externalId: string; clientId: string; createdAt: string }>> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT id, channel, external_id, client_id, created_at FROM channel_bindings WHERE workspace_id = $1 ORDER BY created_at DESC',
-      [workspaceId],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      channel: String(r.channel),
-      externalId: String(r.external_id),
-      clientId: String(r.client_id),
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT id, channel, external_id, client_id, created_at FROM channel_bindings WHERE workspace_id = $1 ORDER BY created_at DESC',
+        [wsId],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        channel: String(r.channel),
+        externalId: String(r.external_id),
+        clientId: String(r.client_id),
+        createdAt: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async recordMessageDelivery(
     input: Omit<MessageDeliveryRecord, 'id' | 'createdAt' | 'updatedAt'>,
   ): Promise<MessageDeliveryRecord> {
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     const id = genId('dlv');
     const now = new Date().toISOString();
-    await this.pool.query(
-      `INSERT INTO message_deliveries (id, workspace_id, channel, conversation_id, recipient, status, external_message_id, error, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [
-        id,
-        input.workspaceId,
-        input.channel,
-        input.conversationId,
-        input.recipient,
-        input.status,
-        input.externalMessageId,
-        input.error,
-        now,
-        now,
-      ],
-    );
-    return { id, ...input, createdAt: now, updatedAt: now };
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        `INSERT INTO message_deliveries (id, workspace_id, channel, conversation_id, recipient, status, external_message_id, error, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [
+          id,
+          wsId,
+          input.channel,
+          input.conversationId,
+          input.recipient,
+          input.status,
+          input.externalMessageId,
+          input.error,
+          now,
+          now,
+        ],
+      );
+    });
+    return { id, ...input, workspaceId: wsId, createdAt: now, updatedAt: now };
   }
 
   async updateDeliveryStatusByExternalId(params: {
@@ -1203,7 +1570,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     let targetWs = params.workspaceId;
     if (!targetWs) {
       const owners = await this.pool.query<{ workspace_id: string }>(
-        'SELECT DISTINCT workspace_id FROM message_deliveries WHERE channel = $1 AND external_message_id = $2 LIMIT 2',
+        'SELECT workspace_id FROM sys_resolve_delivery_workspaces($1, $2)',
         [params.channel, extId],
       );
       if (owners.rows.length === 0) return { updated: false, reason: 'not_found' };
@@ -1211,38 +1578,46 @@ export class PostgresCompanyStorage implements CompanyStorage {
       targetWs = owners.rows[0].workspace_id;
     }
 
-    const res = await this.pool.query(
-      `UPDATE message_deliveries
-       SET status = $1, error = COALESCE($2, error), updated_at = $3
-       WHERE workspace_id = $4 AND channel = $5 AND external_message_id = $6`,
-      [params.status, params.error ?? null, new Date().toISOString(), targetWs, params.channel, extId],
-    );
-    return Number(res.rowCount ?? 0) > 0
-      ? { updated: true, workspaceId: targetWs, reason: 'updated' }
-      : { updated: false, reason: 'not_found' };
+    const wsId = assertValidWorkspaceId(targetWs);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        `UPDATE message_deliveries
+         SET status = $1, error = COALESCE($2, error), updated_at = $3
+         WHERE workspace_id = $4 AND channel = $5 AND external_message_id = $6`,
+        [params.status, params.error ?? null, new Date().toISOString(), wsId, params.channel, extId],
+      );
+      return Number(res.rowCount ?? 0) > 0
+        ? { updated: true, workspaceId: wsId, reason: 'updated' }
+        : { updated: false, reason: 'not_found' };
+    });
   }
 
   async listMessageDeliveries(workspaceId: string, limit = 50): Promise<MessageDeliveryRecord[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT * FROM message_deliveries WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
-      [workspaceId, Math.min(Math.max(limit, 1), 200)],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      workspaceId: String(r.workspace_id),
-      channel: String(r.channel),
-      conversationId: r.conversation_id ? String(r.conversation_id) : null,
-      recipient: String(r.recipient),
-      status: String(r.status) as MessageDeliveryRecord['status'],
-      externalMessageId: r.external_message_id ? String(r.external_message_id) : null,
-      error: r.error ? String(r.error) : null,
-      createdAt: new Date(String(r.created_at)).toISOString(),
-      updatedAt: new Date(String(r.updated_at)).toISOString(),
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT * FROM message_deliveries WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT $2',
+        [wsId, Math.min(Math.max(limit, 1), 200)],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        workspaceId: String(r.workspace_id),
+        channel: String(r.channel),
+        conversationId: r.conversation_id ? String(r.conversation_id) : null,
+        recipient: String(r.recipient),
+        status: String(r.status) as MessageDeliveryRecord['status'],
+        externalMessageId: r.external_message_id ? String(r.external_message_id) : null,
+        error: r.error ? String(r.error) : null,
+        createdAt: new Date(String(r.created_at)).toISOString(),
+        updatedAt: new Date(String(r.updated_at)).toISOString(),
+      }));
+    });
   }
 
+  // ===== Auth, Users, Invitations, Sessions =====
+
   async countUsers(): Promise<number> {
-    const res = await this.pool.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM users');
+    const res = await this.pool.query<{ cnt: string | number }>('SELECT sys_count_users() AS cnt');
     return Number(res.rows[0]?.cnt ?? 0);
   }
 
@@ -1253,7 +1628,7 @@ export class PostgresCompanyStorage implements CompanyStorage {
     workspaceId?: string;
     companyName?: string;
   }): Promise<{ user: DbUser; token: string }> {
-    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
+    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
     const email = input.email.trim().toLowerCase();
     const cleanName = input.name.trim().slice(0, 120);
     const id = genId('usr');
@@ -1263,9 +1638,9 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const sessionHash = sha256(sessionToken);
     const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
-    return this.withTx(async (client) => {
+    return this.withTenantTx(wsId, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(78390163)');
-      const countRes = await client.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM users');
+      const countRes = await client.query<{ cnt: string | number }>('SELECT sys_count_users() AS cnt');
       if (Number(countRes.rows[0]?.cnt ?? 0) > 0) {
         throw new OwnerExistsError();
       }
@@ -1323,18 +1698,21 @@ export class PostgresCompanyStorage implements CompanyStorage {
     const email = input.email.trim().toLowerCase();
     const id = genId('usr');
     const now = new Date().toISOString();
-    const wsId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
-    await this.pool.query(
-      'INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-      [id, email, input.name.trim().slice(0, 120), input.role, wsId, hashPassword(input.password), now],
-    );
+    const wsId = assertValidWorkspaceId(input.workspaceId ?? DEFAULT_WORKSPACE_ID);
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        'INSERT INTO users (id, email, name, role, workspace_id, password_hash, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+        [id, email, input.name.trim().slice(0, 120), input.role, wsId, hashPassword(input.password), now],
+      );
+    });
     return { id, email, name: input.name.trim(), role: input.role, workspaceId: wsId, createdAt: now };
   }
 
   async authenticateUser(email: string, password: string): Promise<DbUser | null> {
-    const res = await this.pool.query<Record<string, unknown>>('SELECT * FROM users WHERE email = $1', [
-      email.trim().toLowerCase(),
-    ]);
+    const res = await this.pool.query<Record<string, unknown>>(
+      'SELECT * FROM sys_authenticate_user_lookup($1)',
+      [email.trim().toLowerCase()],
+    );
     const row = res.rows[0];
     if (!row || !verifyPassword(password, String(row.password_hash))) return null;
     return {
@@ -1347,47 +1725,59 @@ export class PostgresCompanyStorage implements CompanyStorage {
     };
   }
 
-  async createSession(userId: string): Promise<string> {
+  async createSession(userId: string, workspaceId?: string): Promise<string> {
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveUserWorkspace(userId);
+    if (!wsId) {
+      throw new InvalidTenantContextError(`Cannot create session: user "${userId}" workspace not found.`);
+    }
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date().toISOString();
     const expires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-    await this.pool.query(
-      'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1,$2,$3,$4)',
-      [sha256(token), userId, expires, now],
-    );
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1,$2,$3,$4)',
+        [sha256(token), userId, expires, now],
+      );
+    });
     return token;
   }
 
   async listUsersByWorkspace(workspaceId: string): Promise<DbUser[]> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT id, email, name, role, workspace_id, created_at FROM users WHERE workspace_id = $1 ORDER BY created_at ASC',
-      [workspaceId],
-    );
-    return res.rows.map((r) => ({
-      id: String(r.id),
-      email: String(r.email),
-      name: String(r.name),
-      role: String(r.role) as UserRole,
-      workspaceId: String(r.workspace_id),
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT id, email, name, role, workspace_id, created_at FROM users WHERE workspace_id = $1 ORDER BY created_at ASC',
+        [wsId],
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        email: String(r.email),
+        name: String(r.name),
+        role: String(r.role) as UserRole,
+        workspaceId: String(r.workspace_id),
+        createdAt: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async updateUserRole(userId: string, workspaceId: string, nextRole: UserRole): Promise<DbUser | null> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'UPDATE users SET role = $1 WHERE id = $2 AND workspace_id = $3 RETURNING id, email, name, role, workspace_id, created_at',
-      [nextRole, userId, workspaceId],
-    );
-    const row = res.rows[0];
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      email: String(row.email),
-      name: String(row.name),
-      role: String(row.role) as UserRole,
-      workspaceId: String(row.workspace_id),
-      createdAt: new Date(String(row.created_at)).toISOString(),
-    };
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'UPDATE users SET role = $1 WHERE id = $2 AND workspace_id = $3 RETURNING id, email, name, role, workspace_id, created_at',
+        [nextRole, userId, wsId],
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        id: String(row.id),
+        email: String(row.email),
+        name: String(row.name),
+        role: String(row.role) as UserRole,
+        workspaceId: String(row.workspace_id),
+        createdAt: new Date(String(row.created_at)).toISOString(),
+      };
+    });
   }
 
   async createInvitation(input: {
@@ -1397,20 +1787,23 @@ export class PostgresCompanyStorage implements CompanyStorage {
     createdBy: string;
     ttlHours?: number;
   }): Promise<{ inviteToken: string; record: InvitationRecord }> {
+    const wsId = assertValidWorkspaceId(input.workspaceId);
     const inviteToken = crypto.randomBytes(24).toString('hex');
     const tokenHash = sha256(inviteToken);
     const now = new Date().toISOString();
     const expires = new Date(Date.now() + (input.ttlHours ?? 72) * 60 * 60 * 1000).toISOString();
     const email = input.email.trim().toLowerCase();
-    await this.pool.query(
-      'INSERT INTO invitations (token_hash, workspace_id, email, role, created_by, expires_at, used_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,NULL,$7)',
-      [tokenHash, input.workspaceId, email, input.role, input.createdBy, expires, now],
-    );
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query(
+        'INSERT INTO invitations (token_hash, workspace_id, email, role, created_by, expires_at, used_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,NULL,$7)',
+        [tokenHash, wsId, email, input.role, input.createdBy, expires, now],
+      );
+    });
     return {
       inviteToken,
       record: {
         tokenHash,
-        workspaceId: input.workspaceId,
+        workspaceId: wsId,
         email,
         role: input.role,
         createdBy: input.createdBy,
@@ -1422,27 +1815,35 @@ export class PostgresCompanyStorage implements CompanyStorage {
   }
 
   async listInvitations(workspaceId: string): Promise<Array<Omit<InvitationRecord, 'tokenHash'>>> {
-    const res = await this.pool.query<Record<string, unknown>>(
-      'SELECT workspace_id, email, role, created_by, expires_at, used_at, created_at FROM invitations WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 50',
-      [workspaceId],
-    );
-    return res.rows.map((r) => ({
-      workspaceId: String(r.workspace_id),
-      email: String(r.email),
-      role: String(r.role) as Exclude<UserRole, 'owner'>,
-      createdBy: String(r.created_by),
-      expiresAt: new Date(String(r.expires_at)).toISOString(),
-      usedAt: r.used_at ? new Date(String(r.used_at)).toISOString() : null,
-      createdAt: new Date(String(r.created_at)).toISOString(),
-    }));
+    const wsId = assertValidWorkspaceId(workspaceId);
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        'SELECT workspace_id, email, role, created_by, expires_at, used_at, created_at FROM invitations WHERE workspace_id = $1 ORDER BY created_at DESC LIMIT 50',
+        [wsId],
+      );
+      return res.rows.map((r) => ({
+        workspaceId: String(r.workspace_id),
+        email: String(r.email),
+        role: String(r.role) as Exclude<UserRole, 'owner'>,
+        createdBy: String(r.created_by),
+        expiresAt: new Date(String(r.expires_at)).toISOString(),
+        usedAt: r.used_at ? new Date(String(r.used_at)).toISOString() : null,
+        createdAt: new Date(String(r.created_at)).toISOString(),
+      }));
+    });
   }
 
   async acceptInvitation(params: { inviteToken: string; name: string; password: string }): Promise<DbUser> {
     const tokenHash = sha256(params.inviteToken.trim());
-    return this.withTx(async (client) => {
+    const wsId = await this.resolveInvitationWorkspace(tokenHash);
+    if (!wsId) {
+      throw new Error('Приглашение не найдено.');
+    }
+
+    return this.withTenantTx(wsId, async (client) => {
       const invRes = await client.query<Record<string, unknown>>(
-        'SELECT * FROM invitations WHERE token_hash = $1 FOR UPDATE',
-        [tokenHash],
+        'SELECT * FROM invitations WHERE token_hash = $1 AND workspace_id = $2 FOR UPDATE',
+        [tokenHash, wsId],
       );
       const inv = invRes.rows[0];
       if (!inv) throw new Error('Приглашение не найдено.');
@@ -1451,9 +1852,12 @@ export class PostgresCompanyStorage implements CompanyStorage {
         throw new Error('Срок действия приглашения истёк.');
       }
       const now = new Date().toISOString();
-      await client.query('UPDATE invitations SET used_at = $1 WHERE token_hash = $2', [now, tokenHash]);
+      await client.query('UPDATE invitations SET used_at = $1 WHERE token_hash = $2 AND workspace_id = $3', [
+        now,
+        tokenHash,
+        wsId,
+      ]);
       const id = genId('usr');
-      const wsId = String(inv.workspace_id);
       const email = String(inv.email).toLowerCase();
       const role = String(inv.role) as UserRole;
       const cleanName = params.name.trim().slice(0, 120);
@@ -1469,15 +1873,16 @@ export class PostgresCompanyStorage implements CompanyStorage {
     if (!token) return null;
     const tokenHash = sha256(token);
     const res = await this.pool.query<Record<string, unknown>>(
-      `SELECT u.id, u.email, u.name, u.role, u.workspace_id, u.created_at, s.expires_at, s.revoked_at
-       FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = $1`,
+      'SELECT * FROM sys_validate_session_lookup($1)',
       [tokenHash],
     );
     const row = res.rows[0];
     if (!row || row.revoked_at) return null;
+    const wsId = String(row.workspace_id);
     if (new Date(String(row.expires_at)).getTime() < Date.now()) {
-      await this.pool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+      await this.withTenantTx(wsId, async (client) => {
+        await client.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+      });
       return null;
     }
     return {
@@ -1485,24 +1890,34 @@ export class PostgresCompanyStorage implements CompanyStorage {
       email: String(row.email),
       name: String(row.name),
       role: String(row.role) as UserRole,
-      workspaceId: String(row.workspace_id),
+      workspaceId: wsId,
       createdAt: new Date(String(row.created_at)).toISOString(),
     };
   }
 
-  async deleteSession(token: string): Promise<void> {
-    await this.pool.query('UPDATE sessions SET revoked_at = $1 WHERE token_hash = $2', [
-      new Date().toISOString(),
-      sha256(token),
-    ]);
+  async deleteSession(token: string, workspaceId?: string): Promise<void> {
+    if (!token) return;
+    const tokenHash = sha256(token);
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveSessionWorkspace(tokenHash);
+    if (!wsId) return;
+    await this.withTenantTx(wsId, async (client) => {
+      await client.query('UPDATE sessions SET revoked_at = $1 WHERE token_hash = $2', [
+        new Date().toISOString(),
+        tokenHash,
+      ]);
+    });
   }
 
-  async revokeUserSessions(userId: string): Promise<number> {
-    const res = await this.pool.query(
-      'UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL',
-      [new Date().toISOString(), userId],
-    );
-    return Number(res.rowCount ?? 0);
+  async revokeUserSessions(userId: string, workspaceId?: string): Promise<number> {
+    const wsId = workspaceId ? assertValidWorkspaceId(workspaceId) : await this.resolveUserWorkspace(userId);
+    if (!wsId) return 0;
+    return this.withTenantTx(wsId, async (client) => {
+      const res = await client.query(
+        'UPDATE sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL',
+        [new Date().toISOString(), userId],
+      );
+      return Number(res.rowCount ?? 0);
+    });
   }
 
   async checkPolicy(level: PermissionLevel, workspaceId = DEFAULT_WORKSPACE_ID): Promise<PermissionDecision> {
