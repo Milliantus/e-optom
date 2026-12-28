@@ -121,13 +121,18 @@ test('P12.4.1: assertPgDenied accepts real PG15 denials and strictly rejects fal
     },
   );
 
-  // False positives MUST fail loudly
+  // False positives MUST fail loudly (including pool timeouts, query timeouts, syntax, 25P02, network)
   for (const bad of [
     { name: 'syntax-error', err: mkPgErr('syntax error at or near "FORM"', '42601') },
     { name: 'missing-table', err: mkPgErr('relation "backups" does not exist', '42P01') },
     { name: 'missing-column', err: mkPgErr('column "foo" does not exist', '42703') },
     { name: 'aborted-tx', err: mkPgErr('current transaction is aborted, commands ignored until end of transaction block', '25P02') },
     { name: 'connection-error', err: mkPgErr('connection terminated unexpectedly', '08006') },
+    { name: 'connection-refused', err: mkPgErr('connection does not exist', '08001') },
+    { name: 'statement-timeout', err: mkPgErr('canceling statement due to statement timeout', '57014') },
+    { name: 'too-many-connections', err: mkPgErr('sorry, too many clients already', '53300') },
+    { name: 'pool-timeout-no-code', err: mkPgErr('timeout exceeded when trying to connect') },
+    { name: 'etimedout', err: mkPgErr('connect ETIMEDOUT', 'ETIMEDOUT') },
     { name: 'no-sqlstate', err: mkPgErr('permission denied for table backups') },
   ]) {
     await assert.rejects(
@@ -156,6 +161,156 @@ test('P12.4.1: assertPgDenied accepts real PG15 denials and strictly rejects fal
       }),
     /succeeded/i,
   );
+});
+
+/**
+ * Executes a callback inside an explicit transaction that ALWAYS rolls back and
+ * releases the pooled client back to the pool in `finally`, without masking any
+ * original error thrown by `fn`. Any follow-up side-effect verification MUST run
+ * strictly AFTER this helper returns so single-connection (max: 1) pools never deadlock.
+ */
+async function withRolledBackClient<T>(
+  pool: Pick<PgPoolLike, 'connect'>,
+  fn: (client: PgClientLike) => Promise<T>,
+): Promise<T> {
+  const client = await pool.connect();
+  let txOpen = false;
+  let primaryError: unknown = null;
+  let hasPrimaryError = false;
+  let result!: T;
+
+  try {
+    await client.query('BEGIN');
+    txOpen = true;
+    result = await fn(client);
+  } catch (err) {
+    primaryError = err;
+    hasPrimaryError = true;
+  } finally {
+    let rollbackError: unknown = null;
+    if (txOpen) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rbErr) {
+        rollbackError = rbErr;
+      }
+    }
+    client.release();
+    if (!hasPrimaryError && rollbackError !== null) {
+      throw rollbackError;
+    }
+  }
+
+  if (hasPrimaryError) {
+    throw primaryError;
+  }
+  return result;
+}
+
+test('P12.4.2: Pool max:1 lifecycle prevents nested-connection deadlock, rolls back cleanly, and never masks original errors', async () => {
+  let held = false;
+  let rollbackCount = 0;
+  let releaseCount = 0;
+  let failRollback = false;
+  const log: string[] = [];
+
+  const singleConnPool: PgPoolLike = {
+    async query<R = Record<string, unknown>>(sql: string): Promise<PgQueryResult<R>> {
+      const c = await singleConnPool.connect();
+      try {
+        return await c.query<R>(sql);
+      } finally {
+        c.release();
+      }
+    },
+    async connect(): Promise<PgClientLike> {
+      if (held) {
+        throw new Error('timeout exceeded when trying to connect');
+      }
+      held = true;
+      return {
+        async query<R = Record<string, unknown>>(sql: string): Promise<PgQueryResult<R>> {
+          log.push(sql);
+          if (sql === 'ROLLBACK') {
+            rollbackCount += 1;
+            if (failRollback) {
+              throw new Error('simulated rollback socket failure');
+            }
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        release() {
+          held = false;
+          releaseCount += 1;
+        },
+      };
+    },
+    async end(): Promise<void> {},
+  };
+
+  const storage = new PostgresCompanyStorage({ pool: singleConnPool });
+
+  // 1. Reproduce old P12.4.1 deadlock: calling storage.withTenantTx while holding the only connection
+  const leakedClient = await singleConnPool.connect();
+  try {
+    await assert.rejects(
+      () => storage.withTenantTx('ws-a', async (c) => c.query('SELECT id FROM backups')),
+      /timeout exceeded when trying to connect/,
+      'Nested withTenantTx on max:1 pool while client is held MUST fail with connection timeout',
+    );
+  } finally {
+    leakedClient.release();
+  }
+  assert.equal(held, false);
+
+  // 2. Fixed lifecycle: withRolledBackClient releases before follow-up side-effect verification
+  log.length = 0;
+  rollbackCount = 0;
+  releaseCount = 0;
+
+  await withRolledBackClient(singleConnPool, async (client) => {
+    await client.query("SELECT set_config('app.current_workspace_id', '', true)");
+    await assertPgDenied(
+      async () => {
+        const err = new Error('new row violates row-level security policy for table "backups"') as PgErrorLike;
+        err.code = '42501';
+        throw err;
+      },
+      {
+        label: 'simulated-unscoped-insert',
+        expectedCodes: ['42501'],
+        expectedMessage: /row-level security policy/i,
+      },
+    );
+  });
+
+  // Only AFTER client is released may side-effect verification acquire a connection from max:1 pool
+  assert.equal(held, false, 'Client MUST be released before side-effect verification');
+  assert.equal(rollbackCount, 1, 'Transaction MUST be rolled back before release');
+  assert.equal(releaseCount, 1, 'Client MUST be released exactly once');
+
+  await storage.withTenantTx('ws-a', async (chk) => {
+    await chk.query('SELECT id FROM backups WHERE id = $1');
+  });
+  assert.equal(held, false, 'Side-effect verification MUST release client afterwards');
+  assert.deepEqual(log.slice(-4), [
+    'BEGIN',
+    "SELECT set_config('app.current_workspace_id', $1, true)",
+    'SELECT id FROM backups WHERE id = $1',
+    'COMMIT',
+  ]);
+
+  // 3. Cleanup failure during ROLLBACK must NOT mask the original error and MUST still release client
+  failRollback = true;
+  await assert.rejects(
+    () =>
+      withRolledBackClient(singleConnPool, async () => {
+        throw new Error('original_security_assertion_failure');
+      }),
+    /original_security_assertion_failure/,
+  );
+  assert.equal(held, false, 'Client MUST still be released even when ROLLBACK fails');
+  failRollback = false;
 });
 
 test('P12.3.1: Static SQL Audit — Complete 16-table parity, strict fail-closed RLS, password-free prod roles, guarded test bootstrap & pinned SECURITY DEFINER', () => {
@@ -833,9 +988,10 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
     ] as const;
 
     for (const mode of failClosedModes) {
-      const client = await livePool.connect();
-      try {
-        await client.query('BEGIN');
+      const unscopedBkpId = `bkp-fail-${mode}-${runTag}`;
+
+      // Phase 1: execute fail-closed checks inside rolled-back tx, releasing client in finally
+      await withRolledBackClient(livePool as unknown as PgPoolLike, async (client) => {
         if (mode === 'empty') {
           await client.query("SELECT set_config('app.current_workspace_id', '', true)");
         } else if (mode === 'whitespace') {
@@ -858,7 +1014,6 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
         }
 
         // Unscoped direct INSERT into tenant table must fail with SQLSTATE 42501 RLS violation
-        const unscopedBkpId = `bkp-fail-${mode}-${runTag}`;
         await assertPgDenied(
           () =>
             client.query(
@@ -871,16 +1026,14 @@ test('P12.3.1: Real PostgreSQL 15+ Fail-Closed RLS, Full 16-Table Isolation, Poo
             expectedMessage: /row-level security policy/i,
           },
         );
+      });
 
-        await client.query('ROLLBACK');
-        // Side-effect check: unscoped row must NOT exist in Tenant A
-        await storage.withTenantTx(wsA, async (chk) => {
-          const r = await chk.query('SELECT id FROM backups WHERE id = $1', [unscopedBkpId]);
-          assert.equal(r.rows.length, 0, `Unscoped INSERT (${mode}) must leave zero side effects`);
-        });
-      } finally {
-        client.release();
-      }
+      // Phase 2: AFTER the pooled client is rolled back and released, verify zero side effects
+      // on a fresh Tenant A transaction (prevents max:1 pool deadlock).
+      await storage.withTenantTx(wsA, async (chk) => {
+        const r = await chk.query('SELECT id FROM backups WHERE id = $1', [unscopedBkpId]);
+        assert.equal(r.rows.length, 0, `Unscoped INSERT (${mode}) must leave zero side effects`);
+      });
     }
 
     // =========================================================================
